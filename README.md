@@ -9,6 +9,7 @@ This instance uses two 128 GB AMD Strix Halo PCs (Bosgame M5 nodes) linked over 
 - Turnkey scripts. Start with a fresh Ubuntu install and the scripts handle all the rest.
 - The tested Bosgame M5 nodes are linked over USB4. The verifier targets at least 8 Gbit/s over the private link. A USB4 data cable is required. I use https://link.amazon/B03prmZHS
 - Qwen3.8-Flash-Next supports the Q4, Q5, and Q6 quantization presets and different context window sizes. The default profile pins Unsloth Dynamic v3.1 `UD-Q4_K_XL` with two 512 Ki-token slots, Q8 KV, and a `20,80` controller-to-worker tensor split to reserve controller memory for ComfyUI.
+- The controller loads the pinned Qwen vision projector so clients can submit images through the multimodal API.
 - ComfyUI is installed on both nodes with a shared workspace for models, custom-node source, workflows, inputs, and outputs. The controller service is active by default; the peer service is installed in standby to protect the Qwen RPC worker.
 - Native Hunyuan3D workflows use an automatically selected, ComfyUI-only SDPA compatibility policy for the Radeon 8060S. The installer prefers default attention when it passes an exact-shape GPU probe and otherwise enables the verified Math SDPA fallback.
 - The controller exposes the shared ComfyUI workspace as an anonymous, read/write `comfyui` share so Windows clients can manage models, custom-node source, workflows, inputs, and outputs without SSH.
@@ -107,7 +108,7 @@ tracked edits in the local ComfyUI checkout.
 - Sufficient local storage for the selected model and, if enabled, the optional peer RPC cache
 - A trusted LAN: the default Samba shares are anonymous and read/write
 
-The installer planning estimates are 110 GiB for Q4, 150 GiB for Q5, and 160 GiB for Q6. For a fresh download, allow roughly 129 GiB, 173 GiB, and 183 GiB of free space respectively because the installer reserves 25 GiB during download. The optional peer RPC disk cache is disabled by default. Q5 and Q6 are experimental on this two-node topology. If Hugging Face authentication is required, set `HF_TOKEN` and preserve it through `sudo`, for example: `sudo --preserve-env=HF_TOKEN bash setup-qwen3d8.sh ...`.
+The installer planning estimates are 110 GiB for Q4, 150 GiB for Q5, and 160 GiB for Q6, plus 1 GiB for the controller's vision projector weights. Image processing can require additional working memory. For a fresh download, allow roughly 130 GiB, 174 GiB, and 184 GiB of free space respectively because the installer reserves 25 GiB during download. The optional peer RPC disk cache is disabled by default. Q5 and Q6 are experimental on this two-node topology. If Hugging Face authentication is required, set `HF_TOKEN` and preserve it through `sudo`, for example: `sudo --preserve-env=HF_TOKEN bash setup-qwen3d8.sh ...`.
 
 ## Quick start
 

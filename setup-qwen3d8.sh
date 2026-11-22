@@ -46,6 +46,10 @@ MODEL_SHARD_COUNT=""
 MODEL_MEMORY_ESTIMATE_GIB=""
 MODEL_ARTIFACT_GIB=""
 MODEL_ALIAS=""
+MMPROJ_FILE=""
+MMPROJ_EXPECTED_BYTES=904004000
+MMPROJ_SHA256="1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980"
+MMPROJ_MEMORY_ESTIMATE_GIB=1
 HF_TOOLS_VENV="${HF_TOOLS_VENV:-/opt/qwen3d8-hf-tools}"
 LARGE_QUANT_BLOCKER_SOURCE="${LARGE_QUANT_BLOCKER_SOURCE:-https://github.com/ggml-org/llama.cpp/issues/27865#issuecomment-5551333251}"
 MODEL_SIZE_SOURCE="${MODEL_SIZE_SOURCE:-https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/$MODEL_REVISION}"
@@ -160,7 +164,8 @@ Options:
   --skip-rocm                Do not install ROCm
   --skip-memory              Do not configure TTM/GTT
   --skip-build               Do not build llama.cpp
-  --skip-model               Do not download/verify the selected model
+  --skip-model               Do not download the model or vision projector;
+                             the controller requires an existing projector
   --no-webui                 Do not install Docker, Open WebUI, or Nginx
   -h, --help                 Show this help
 
@@ -318,6 +323,7 @@ resolve_quant() {
       ;;
   esac
   MODEL_DIR="$MODEL_ROOT/$MODEL_QUANT"
+  MMPROJ_FILE="$MODEL_ROOT/mmproj-F16.gguf"
   MODEL_ALIAS="qwen3.8-flash-next-${QUANT,,}"
   MODEL_ARTIFACT_GIB="$(
     awk -v bytes="$MODEL_EXPECTED_BYTES" \
@@ -390,7 +396,8 @@ compute_memory_plan() {
       -v ratio="$controller_ratio" \
       -v total="$ratio_sum" \
       -v host="$HOST_BUFFER_ESTIMATE_GIB" \
-      'BEGIN { printf "%.1f", distributed * ratio / total + host }'
+      -v projector="$MMPROJ_MEMORY_ESTIMATE_GIB" \
+      'BEGIN { printf "%.1f", distributed * ratio / total + host + projector }'
   )"
   PEER_ESTIMATE_GIB="$(
     awk \
@@ -551,6 +558,7 @@ echo "  exact artifact:           $MODEL_ARTIFACT_GIB GiB"
 echo "  rounded model budget:     $MODEL_MEMORY_ESTIMATE_GIB GiB"
 echo "  KV cache:                 $KV_CACHE_TYPE ($KV_MEMORY_ESTIMATE_GIB GiB estimate)"
 echo "  controller-only buffer:   $HOST_BUFFER_ESTIMATE_GIB GiB"
+echo "  vision projector:         $MMPROJ_MEMORY_ESTIMATE_GIB GiB weight estimate"
 echo "  balance:                  $TENSOR_SPLIT (controller,peer)"
 echo "  estimated controller use: $CONTROLLER_ESTIMATE_GIB GiB"
 echo "  estimated peer use:       $PEER_ESTIMATE_GIB GiB"
@@ -921,6 +929,10 @@ download_model() {
   else
     remaining_bytes=$((MODEL_EXPECTED_BYTES - existing_bytes))
   fi
+  if [ ! -f "$MMPROJ_FILE" ] \
+      || [ "$(stat -c '%s' "$MMPROJ_FILE")" -ne "$MMPROJ_EXPECTED_BYTES" ]; then
+    remaining_bytes=$((remaining_bytes + MMPROJ_EXPECTED_BYTES))
+  fi
   required_bytes=$((remaining_bytes + reserve_bytes))
   check_free_space "$MODEL_ROOT" "$required_bytes" "$QUANT model"
   install -d -m 2775 -o "$LLAMA_USER" -g "$LLAMA_USER" "$MODEL_ROOT"
@@ -937,6 +949,7 @@ download_model() {
     "$HF_TOOLS_VENV/bin/hf" download "$MODEL_REPO" \
       --revision "$MODEL_REVISION" \
       --include "$MODEL_QUANT/*" \
+      --include "${MMPROJ_FILE##*/}" \
       --local-dir "$MODEL_ROOT"
 
   shard_count="$(find "$MODEL_DIR" -maxdepth 1 -type f -name '*.gguf' | wc -l)"
@@ -984,6 +997,9 @@ MODEL_REPO=$MODEL_REPO
 MODEL_REVISION=$MODEL_REVISION
 MODEL_FILE=$MODEL_FILE
 MODEL_EXPECTED_BYTES=$MODEL_EXPECTED_BYTES
+MMPROJ_FILE=$MMPROJ_FILE
+MMPROJ_EXPECTED_BYTES=$MMPROJ_EXPECTED_BYTES
+MMPROJ_MEMORY_ESTIMATE_GIB=$MMPROJ_MEMORY_ESTIMATE_GIB
 MODEL_ARTIFACT_GIB=$MODEL_ARTIFACT_GIB
 MODEL_QUANT=$MODEL_QUANT
 MODEL_ALIAS=$MODEL_ALIAS
@@ -1122,6 +1138,14 @@ install_server_service() {
 
   log "Installing the Qwen3.8 $QUANT controller service"
 
+  [ -f "$MMPROJ_FILE" ] || die "vision projector is missing: $MMPROJ_FILE; rerun without --skip-model"
+  [ "$(stat -c '%s' "$MMPROJ_FILE")" -eq "$MMPROJ_EXPECTED_BYTES" ] \
+    || die "vision projector has an unexpected size: $MMPROJ_FILE"
+  printf '%s  %s\n' "$MMPROJ_SHA256" "$MMPROJ_FILE" | sha256sum --status -c - \
+    || die "vision projector checksum does not match the pinned model revision: $MMPROJ_FILE"
+  sudo -u "$LLAMA_USER" test -r "$MMPROJ_FILE" \
+    || die "vision projector is not readable by $LLAMA_USER: $MMPROJ_FILE"
+
   if [ "$CONTEXT_SCALING" = "yarn" ]; then
     local llama_help
     llama_help="$(
@@ -1174,7 +1198,8 @@ ExecStart=/usr/bin/env -u GGML_CUDA_ENABLE_UNIFIED_MEMORY \
   --batch-size 1024 \
   --ubatch-size 128 \
   --flash-attn on \
-  --no-mmproj \
+  --mmproj $MMPROJ_FILE \
+  --mmproj-device ROCm0 \
   --jinja \
   --reasoning on \
   --host 0.0.0.0 \
@@ -1364,6 +1389,7 @@ echo "  llama.cpp:     $LLAMA_CPP_TAG ($LLAMA_CPP_COMMIT)"
 echo "  USB4:          $CLUSTER_LOCAL_IP -> $CLUSTER_PEER_IP"
 if [ "$NODE_ROLE" = "server" ]; then
   echo "  model:         $MODEL_FILE"
+  echo "  projector:     $MMPROJ_FILE"
   echo "  API:           http://127.0.0.1:$LLAMA_PORT/v1"
   [ "$INSTALL_WEBUI" = "1" ] && echo "  LAN UI/API:    http://$(hostname -s):$NGINX_PORT"
   echo "  status:        sudo qwen3d8-status"

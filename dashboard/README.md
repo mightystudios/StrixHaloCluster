@@ -111,6 +111,9 @@ python3 dashboard/cluster_tests.py --config /etc/qwen3d8/dashboard.json usb4
 python3 dashboard/cluster_tests.py --config /etc/qwen3d8/dashboard.json all
 ```
 
+The configuration check verifies that the controller loads its vision projector
+and reports image support.
+
 The capacity test sends the configured number of concurrent synthetic requests
 to `llama-server`. The prompt input and output token counts are separate
 settings. Override them for a one-off CLI run:

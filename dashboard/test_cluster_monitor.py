@@ -835,12 +835,18 @@ class DashboardConfigurationTests(unittest.TestCase):
 
 
 class YarnConfigurationTests(unittest.TestCase):
-    def test_server_configuration_validates_yarn_settings(self) -> None:
+    def _server_configuration(
+        self,
+        vision: bool | None = True,
+        projector: str | None = "/srv/models/mmproj-F16.gguf",
+        projector_disabled: str | None = None,
+    ) -> cluster_tests.TestResult:
         environment = "\n".join(
             (
                 "NODE_ROLE=server",
                 "MODEL_QUANT=UD-Q4_K_XL",
                 "MODEL_REVISION=f5d175de2cf7f720d45d6064019a81fcf056e986",
+                "MMPROJ_FILE=/srv/models/mmproj-F16.gguf",
                 "TENSOR_SPLIT=20,80",
                 "KV_CACHE_TYPE=q8_0",
                 "PARALLEL_SLOTS=3",
@@ -860,6 +866,8 @@ class YarnConfigurationTests(unittest.TestCase):
                 "  --kv-unified-per-slot 524288 \\",
                 "  --cache-type-k q8_0 \\",
                 "  --cache-type-v q8_0 \\",
+                f"  --mmproj {projector} \\" if projector else "",
+                f"  {projector_disabled} \\" if projector_disabled else "",
                 "  --override-kv qwen4exp.context_length=int:524288 \\",
                 "  --rope-scaling yarn \\",
                 "  --rope-scale 2 \\",
@@ -867,6 +875,9 @@ class YarnConfigurationTests(unittest.TestCase):
             )
         )
         slots = [{"n_ctx": 524288} for _ in range(3)]
+        props: dict[str, object] = {"total_slots": 3}
+        if vision is not None:
+            props["modalities"] = {"vision": vision}
         with (
             patch.object(cluster_tests.Path, "read_text", return_value=environment),
             patch.object(cluster_tests, "_unit_text", return_value=unit),
@@ -880,12 +891,12 @@ class YarnConfigurationTests(unittest.TestCase):
                 "http_json",
                 side_effect=[
                     (200, {"status": "ok"}),
-                    (200, {"total_slots": 3}),
+                    (200, props),
                     (200, slots),
                 ],
             ),
         ):
-            result = cluster_tests.configuration_test(
+            return cluster_tests.configuration_test(
                 {
                     "role": "server",
                     "llama_url": "http://127.0.0.1:8081",
@@ -895,7 +906,10 @@ class YarnConfigurationTests(unittest.TestCase):
                 }
             )
 
+    def test_server_configuration_validates_yarn_settings(self) -> None:
+        result = self._server_configuration()
         self.assertTrue(result.ok, result.render())
+        self.assertIn("[PASS] runtime reports vision support", result.lines)
         self.assertIn(
             "[PASS] cluster.env enables YaRN 2x from 262144 tokens",
             result.lines,
@@ -904,3 +918,29 @@ class YarnConfigurationTests(unittest.TestCase):
             "[PASS] systemd enables YaRN 2x and overrides the model context limit",
             result.lines,
         )
+
+    def test_server_configuration_rejects_unavailable_vision(self) -> None:
+        for vision in (False, None):
+            with self.subTest(vision=vision):
+                result = self._server_configuration(vision=vision)
+                self.assertFalse(result.ok)
+                self.assertIn(
+                    "[FAIL] runtime does not report vision support", result.lines
+                )
+
+    def test_server_configuration_rejects_invalid_projector(self) -> None:
+        for projector, disabled in (
+            (None, None),
+            ("/srv/models/other-projector.gguf", None),
+            ("/srv/models/mmproj-F16.gguf", "--no-mmproj"),
+            ("/srv/models/mmproj-F16.gguf", "--no-mmproj-auto"),
+        ):
+            with self.subTest(projector=projector, disabled=disabled):
+                result = self._server_configuration(
+                    projector=projector, projector_disabled=disabled
+                )
+                self.assertFalse(result.ok)
+                self.assertIn(
+                    "[FAIL] systemd vision projector is missing, mismatched, or disabled",
+                    result.lines,
+                )

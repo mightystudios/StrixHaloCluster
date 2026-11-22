@@ -381,6 +381,18 @@ def configuration_test(
         unit_split = _flag_value(unit_text, "--tensor-split")
         unit_cache_k = _flag_value(unit_text, "--cache-type-k")
         unit_cache_v = _flag_value(unit_text, "--cache-type-v")
+        unit_mmproj = _flag_value(unit_text, "--mmproj")
+        expected_mmproj = env.get("MMPROJ_FILE")
+        unit_flags = unit_text.split()
+        if (
+            expected_mmproj
+            and unit_mmproj == expected_mmproj
+            and "--no-mmproj" not in unit_flags
+            and "--no-mmproj-auto" not in unit_flags
+        ):
+            _pass(result, f"systemd loads vision projector {unit_mmproj}")
+        else:
+            _fail(result, "systemd vision projector is missing, mismatched, or disabled")
         if unit_slots == str(expected_slots):
             _pass(result, f"systemd starts llama-server with --parallel {unit_slots}")
         else:
@@ -461,6 +473,11 @@ def configuration_test(
                     result,
                     f"runtime reports total_slots={runtime_slots}; expected {expected_slots}",
                 )
+            modalities = props_body.get("modalities")
+            if isinstance(modalities, dict) and modalities.get("vision") is True:
+                _pass(result, "runtime reports vision support")
+            else:
+                _fail(result, "runtime does not report vision support")
         else:
             _fail(result, f"could not read /props: {props_body}")
 
