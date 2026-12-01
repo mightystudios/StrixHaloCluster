@@ -21,21 +21,28 @@ FULL_CAPACITY_CONFIRMATION = (
 SERVER_RESTART_UNIT = "qwen3d8-server-restart.service"
 COMFYUI_RESTART_UNIT = "qwen3d8-comfyui-restart.service"
 SERVER_RESTART_CONFIRMATION = (
-    "Restart the controller Qwen server? Active inference requests will be "
+    "Restart the controller model server? Active inference requests will be "
     "interrupted, and model loading may take several minutes."
+)
+PEER_SERVER_RESTART_CONFIRMATION = (
+    "Restart the peer model server? Active inference requests on the peer "
+    "will be interrupted, and model loading may take several minutes."
+)
+BOTH_SERVER_RESTART_CONFIRMATION = (
+    "Restart both model servers? All active inference requests stop, and "
+    "both nodes reload the model before serving again."
 )
 COMFYUI_CONTROLLER_RESTART_CONFIRMATION = (
     "Restart controller ComfyUI? Active workflows on the controller will be "
     "interrupted."
 )
 COMFYUI_PEER_RESTART_CONFIRMATION = (
-    "Start or restart peer ComfyUI? The peer is standby by default. Running "
-    "it reduces Qwen RPC memory headroom, and active peer workflows will be "
-    "interrupted."
+    "Restart peer ComfyUI? The service waits for its local model server "
+    "before starting. Active peer workflows will be interrupted."
 )
 COMFYUI_BOTH_RESTART_CONFIRMATION = (
-    "Start or restart both ComfyUI instances? This starts the standby peer, "
-    "reduces Qwen RPC memory headroom, and interrupts active workflows."
+    "Restart both ComfyUI instances? This restarts active workflows and "
+    "waits for the peer model server before starting peer ComfyUI."
 )
 
 try:
@@ -51,8 +58,7 @@ try:
     from .token_metrics import TokenRateStore
     from .cluster_tests import (
         TestResult,
-        capacity_test,
-        capacity_test_series,
+        capacity_all_nodes_series,
         configuration_test,
         full_test,
         runtime_health_test,
@@ -71,8 +77,7 @@ except ImportError:
     from token_metrics import TokenRateStore
     from cluster_tests import (
         TestResult,
-        capacity_test,
-        capacity_test_series,
+        capacity_all_nodes_series,
         configuration_test,
         full_test,
         runtime_health_test,
@@ -201,22 +206,24 @@ def render_installed_configuration(config: dict[str, Any]) -> str:
     else:
         scale_text = context_scaling
     kv_cache = config.get("kv_cache_type")
-    tensor_split = config.get("tensor_split")
+    mtp = "MTP (Q8_0 draft)" if str(config.get("mtp_file") or "").strip() else "off"
 
     return "\n".join(
         (
-            "## Installed Qwen configuration",
-            "Values loaded from the controller's Qwen installation at dashboard startup.",
+            "## Installed model configuration",
+            "Values loaded from the controller's Signal installation at "
+            "dashboard startup. One llama-server runs per node; the shared "
+            "/v1 endpoint routes across both.",
             "",
-            "| Active model | Quantization level | Context window | Context scaling | KV cache | Tensor split | Parallel slots |",
+            "| Active model | Quantization level | Context window | Context scaling | KV cache | Speculative decoding | Slots per node |",
             "| --- | --- | --- | --- | --- | --- | ---: |",
-            "| {model} | {quantization} | {context} | {scaling} | {kv_cache} | {tensor_split} | {parallel} |".format(
+            "| {model} | {quantization} | {context} | {scaling} | {kv_cache} | {mtp} | {parallel} |".format(
                 model=_configuration_value(model),
                 quantization=_configuration_value(quantization),
                 context=_configuration_value(context_text),
                 scaling=_configuration_value(scale_text),
                 kv_cache=_configuration_value(kv_cache),
-                tensor_split=_configuration_value(tensor_split),
+                mtp=_configuration_value(mtp),
                 parallel=_configuration_value(parallel_slots),
             ),
         )
@@ -396,8 +403,21 @@ def render_status(cluster: dict[str, Any]) -> str:
             )
         else:
             user_text = f"{active_users}; OS {users.get('sessions', 'n/a')}"
+        inference = node.get("inference")
+        inference = inference if isinstance(inference, dict) else {}
+        load_progress = node.get("model_load_progress")
+        progress_text = ""
+        if isinstance(load_progress, dict):
+            rate = load_progress.get("sectors_read_per_minute")
+            if isinstance(rate, (int, float)):
+                device = load_progress.get("device", "disk")
+                progress_text = (
+                    f"; model loading, {device} reads {rate:,.0f} sectors/min"
+                )
+            else:
+                progress_text = "; model loading (sampling disk reads)"
         row = [
-            f"{_status_icon(node.get('status'))} {node.get('hostname', 'unknown')}",
+            f"{_status_icon(node.get('status'))} {node.get('hostname', 'unknown')}{progress_text}",
             str(node.get("role", "unknown")),
             f"{format_bytes(memory.get('used_bytes'))} / "
             f"{format_bytes(memory.get('available_bytes'))}",
@@ -500,8 +520,8 @@ def render_detailed_telemetry(details: dict[str, Any]) -> str:
                 f"| Users | {users.get('active_inference', 'n/a')} active inference / "
                 f"{users.get('sessions', 'n/a')} OS sessions |",
                 f"| USB4 | {network.get('interface', 'n/a')} "
-                f"{network.get('operstate', 'unknown')}; RPC "
-                f"{'reachable' if network.get('rpc_reachable') else 'unreachable/unknown'} |",
+                f"{network.get('operstate', 'unknown')}; inference listener "
+                f"{'up' if network.get('llama_listener') else 'down/unknown'} |",
                 f"| Services | {_service_text(node.get('services'))} |",
             ]
         )
@@ -545,6 +565,7 @@ def render_detailed_telemetry(details: dict[str, Any]) -> str:
 
         if inference:
             health = inference.get("health")
+            load_progress = inference.get("load_progress")
             health_status = (
                 health.get("status_code", "n/a")
                 if isinstance(health, dict)
@@ -556,11 +577,28 @@ def render_detailed_telemetry(details: dict[str, Any]) -> str:
                     "**Inference runtime**",
                     "",
                     f"Health: {health_status}  |  "
+                    f"State: {inference.get('state', 'ready' if inference.get('ready') else 'unknown')}  |  "
                     f"Model: {inference.get('model_path', 'n/a')}  |  "
                     f"Slots: {inference.get('active_slots', 'n/a')}/"
                     f"{inference.get('total_slots', 'n/a')}",
                 ]
             )
+            if isinstance(load_progress, dict):
+                sectors_per_minute = load_progress.get("sectors_read_per_minute")
+                mib_per_minute = load_progress.get("mib_per_minute")
+                if isinstance(sectors_per_minute, (int, float)):
+                    load_text = (
+                        f"Disk reads: {sectors_per_minute:,.0f} sectors/min "
+                        f"({mib_per_minute:,.1f} MiB/min)"
+                        if isinstance(mib_per_minute, (int, float))
+                        else f"Disk reads: {sectors_per_minute:,.0f} sectors/min"
+                    )
+                else:
+                    load_text = "Sampling disk reads; rate available after next refresh"
+                lines.append(
+                    f"Model load: {load_text} "
+                    "(aggregate device I/O, not model-specific progress or ETA)"
+                )
             slots = inference.get("slots", [])
             if isinstance(slots, list) and slots:
                 lines.extend(
@@ -618,12 +656,64 @@ class DashboardApp:
         summary, token_history, error_log, details = self.refresh()
         return output, summary, token_history, error_log, details
 
-    def restart_server(self) -> tuple[str, str, str, str, str]:
-        """Request a controlled restart of the controller Qwen service."""
+    def _restart_local_server(self) -> tuple[bool, str]:
+        try:
+            completed = subprocess.run(
+                ["systemctl", "start", SERVER_RESTART_UNIT],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"controller: {exc}"
 
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip()
+            fallback = f"systemctl exited {completed.returncode}"
+            return False, f"controller: {detail[:500] or fallback}"
+        return True, "controller: restart requested"
+
+    def _restart_peer_server(self) -> tuple[bool, str]:
+        agent_url = str(self.config.get("peer_agent_url", "")).rstrip("/")
+        if not agent_url:
+            return False, "peer: peer_agent_url is not configured"
+
+        headers: dict[str, str] = {}
+        token = read_token(self.config.get("peer_agent_token_file"))
+        if token:
+            headers["X-Cluster-Agent-Token"] = token
+        status, body = http_post_json(
+            f"{agent_url}/actions/restart-server",
+            {},
+            timeout=30,
+            headers=headers,
+        )
+        if status not in {200, 202}:
+            if isinstance(body, dict):
+                detail = body.get("error") or body.get("message") or body
+            else:
+                detail = body
+            return False, f"peer: HTTP {status}: {detail}"
+        if not isinstance(body, dict) or body.get("status") not in {
+            "accepted",
+            "ok",
+        }:
+            return False, f"peer: invalid agent response: {body}"
+        return True, "peer: restart requested"
+
+    def restart_server(self, target: str = "both") -> tuple[str, str, str, str, str]:
+        """Request a controlled restart of the Signal llama-server units."""
+
+        normalized_target = target.strip().lower()
+        if normalized_target not in {"controller", "peer", "both"}:
+            message = f"[FAIL] Unknown server restart target: {target}"
+            self._log_error(message)
+            return self._action_response(message)
         if str(self.config.get("role", "")).lower() != "server":
             message = (
-                "[FAIL] Qwen server restart is available only on the controller."
+                "[FAIL] Model server restart controls are available only on "
+                "the controller dashboard."
             )
             self._log_error(message)
             return self._action_response(message)
@@ -631,39 +721,28 @@ class DashboardApp:
         with self._test_lock:
             if self._active_test:
                 message = (
-                    f"[FAIL] Cannot restart the Qwen server while "
+                    f"[FAIL] Cannot restart the model servers while "
                     f"{self._active_test} is running. Cancel it first."
                 )
                 self._log_error(message)
                 return self._action_response(message)
-            self._active_test = "Qwen server restart"
+            self._active_test = f"model server {normalized_target} restart"
             try:
-                completed = subprocess.run(
-                    ["systemctl", "start", SERVER_RESTART_UNIT],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                message = f"[FAIL] Could not request Qwen server restart: {exc}"
-                self._log_error(message)
-                return self._action_response(message)
+                results: list[tuple[bool, str]] = []
+                if normalized_target in {"peer", "both"}:
+                    results.append(self._restart_peer_server())
+                if normalized_target in {"controller", "both"}:
+                    results.append(self._restart_local_server())
             finally:
                 self._active_test = ""
 
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).strip()
-            fallback = f"systemctl exited {completed.returncode}"
-            message = (
-                "[FAIL] Qwen server restart request failed: "
-                f"{detail[:500] or fallback}"
-            )
+        details = "; ".join(detail for _, detail in results)
+        if not all(ok for ok, _ in results):
+            message = f"[FAIL] Model server restart request incomplete: {details}"
             self._log_error(message)
             return self._action_response(message)
-
         return self._action_response(
-            "[PASS] Qwen server restart requested. "
+            f"[PASS] Model server {details}. "
             "The dashboard will report readiness after model loading completes."
         )
 
@@ -873,19 +952,16 @@ class DashboardApp:
             cancel_event: threading.Event | None = None,
             progress: Callable[..., Any] | None = None,
         ) -> TestResult:
-            measured_repetitions = (
-                int(repetitions)
-                if repetitions is not None
-                else int(config.get("capacity_test_repetitions", 3))
-            )
-            return capacity_test_series(
+            return capacity_all_nodes_series(
                 config,
                 context_tokens=integer_or_none(context_tokens),
                 input_tokens=integer_or_none(input_tokens),
                 output_tokens=integer_or_none(output_tokens),
                 parallel=integer_or_none(parallel),
                 warmup=bool(warmup),
-                repetitions=measured_repetitions,
+                repetitions=(
+                    int(repetitions) if repetitions is not None else None
+                ),
                 cancel_event=cancel_event,
                 progress=progress,
             )
@@ -956,8 +1032,14 @@ def build_demo(app: DashboardApp) -> Any:
     def run_all_with_progress(progress=gr.Progress()):
         return app.run_all(progress=progress)
 
-    def restart_server():
-        return app.restart_server()
+    def restart_controller_server():
+        return app.restart_server("controller")
+
+    def restart_peer_server():
+        return app.restart_server("peer")
+
+    def restart_both_servers():
+        return app.restart_server("both")
 
     def restart_controller_comfyui():
         return app.restart_comfyui("controller")
@@ -981,7 +1063,9 @@ def build_demo(app: DashboardApp) -> Any:
             interactive=False,
         )
 
-        restart_button = None
+        restart_controller_server_button = None
+        restart_peer_server_button = None
+        restart_both_servers_button = None
         restart_controller_comfyui_button = None
         restart_peer_comfyui_button = None
         restart_both_comfyui_button = None
@@ -992,14 +1076,21 @@ def build_demo(app: DashboardApp) -> Any:
                 "workflows. Active requests on the selected service stop."
             )
             with gr.Row():
-                restart_button = gr.Button(
-                    "Restart Qwen server", variant="stop"
+                restart_controller_server_button = gr.Button(
+                    "Restart controller model server", variant="stop"
                 )
+                restart_peer_server_button = gr.Button(
+                    "Restart peer model server", variant="stop"
+                )
+                restart_both_servers_button = gr.Button(
+                    "Restart both model servers", variant="stop"
+                )
+            with gr.Row():
                 restart_controller_comfyui_button = gr.Button(
                     "Restart controller ComfyUI", variant="stop"
                 )
                 restart_peer_comfyui_button = gr.Button(
-                    "Start/restart peer ComfyUI", variant="stop"
+                    "Restart peer ComfyUI", variant="stop"
                 )
                 restart_both_comfyui_button = gr.Button(
                     "Start/restart both ComfyUI instances", variant="stop"
@@ -1028,9 +1119,10 @@ def build_demo(app: DashboardApp) -> Any:
         with gr.Group():
             gr.Markdown("## Capacity Test")
             gr.Markdown(
-                "Capacity testing sends synthetic requests to the controller. "
-                "The prompt input and response sizes below define a repeatable "
-                "timing test. Run it when no production workload is active."
+                "Capacity testing sends synthetic requests to the model "
+                "server on each node in turn. The prompt input and response "
+                "sizes below define a repeatable timing test. Run it when no "
+                "production workload is active."
             )
             with gr.Row():
                 input_input = gr.Number(
@@ -1084,11 +1176,21 @@ def build_demo(app: DashboardApp) -> Any:
             run_runtime_with_progress,
             outputs=[output, status, token_history, error_log, details],
         )
-        if restart_button is not None:
-            restart_button.click(
-                restart_server,
+        if restart_controller_server_button is not None:
+            restart_controller_server_button.click(
+                restart_controller_server,
                 outputs=[output, status, token_history, error_log, details],
                 js=f"() => window.confirm({json.dumps(SERVER_RESTART_CONFIRMATION)})",
+            )
+            restart_peer_server_button.click(
+                restart_peer_server,
+                outputs=[output, status, token_history, error_log, details],
+                js=f"() => window.confirm({json.dumps(PEER_SERVER_RESTART_CONFIRMATION)})",
+            )
+            restart_both_servers_button.click(
+                restart_both_servers,
+                outputs=[output, status, token_history, error_log, details],
+                js=f"() => window.confirm({json.dumps(BOTH_SERVER_RESTART_CONFIRMATION)})",
             )
         if restart_controller_comfyui_button is not None:
             restart_controller_comfyui_button.click(

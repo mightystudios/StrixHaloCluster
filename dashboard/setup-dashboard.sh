@@ -29,10 +29,10 @@ USB4_ENV="${USB4_ENV:-/etc/default/usb4-cluster}"
 CLUSTER_IFACE="${CLUSTER_IFACE:-usb4llm0}"
 LOCAL_IP="${LOCAL_IP:-10.200.0.1}"
 PEER_IP="${PEER_IP:-10.200.0.2}"
-RPC_PORT="${RPC_PORT:-50053}"
 LLAMA_PORT="${LLAMA_PORT:-8081}"
+ROUTER_PEER_IP=""
 IPERF_PORT="${IPERF_PORT:-5201}"
-PARALLEL_SLOTS="${PARALLEL_SLOTS:-2}"
+PARALLEL_SLOTS="${PARALLEL_SLOTS:-1}"
 CONTEXT_PER_SLOT="${CONTEXT_PER_SLOT:-524288}"
 CAPACITY_TEST_OUTPUT_TOKENS="${CAPACITY_TEST_OUTPUT_TOKENS:-8192}"
 CAPACITY_TEST_SAFETY_MARGIN="${CAPACITY_TEST_SAFETY_MARGIN:-96}"
@@ -97,7 +97,7 @@ if [ -r "$CLUSTER_ENV" ]; then
   NODE_ROLE="${NODE_ROLE:-${CLUSTER_ROLE:-}}"
   LOCAL_IP="${CLUSTER_LOCAL_IP:-$LOCAL_IP}"
   PEER_IP="${CLUSTER_PEER_IP:-$PEER_IP}"
-  RPC_PORT="${RPC_PORT:-$RPC_PORT}"
+  ROUTER_PEER_IP="${ROUTER_PEER_IP:-$PEER_IP}"
   LLAMA_PORT="${LLAMA_PORT:-$LLAMA_PORT}"
   PARALLEL_SLOTS="${PARALLEL_SLOTS:-$PARALLEL_SLOTS}"
   CONTEXT_PER_SLOT="${CONTEXT_PER_SLOT:-$CONTEXT_PER_SLOT}"
@@ -208,7 +208,7 @@ case "$NODE_ROLE" in
   *) die "--role must be server or peer" ;;
 esac
 
-for value in "$DASHBOARD_PORT" "$AGENT_PORT" "$RPC_PORT" "$LLAMA_PORT" "$IPERF_PORT"; do
+for value in "$DASHBOARD_PORT" "$AGENT_PORT" "$LLAMA_PORT" "$IPERF_PORT"; do
   [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -ge 1 ] && [ "$value" -le 65535 ] \
     || die "invalid port: $value"
 done
@@ -328,23 +328,22 @@ if ! sudo -u "$SERVICE_USER" test -w "$METRICS_DIR"; then
   die "service user '$SERVICE_USER' cannot write metrics directory: $METRICS_DIR"
 fi
 
-if [ "$NODE_ROLE" = "server" ]; then
-  MONITORED_PATHS='["/", "/srv/models"]'
-else
-  MONITORED_PATHS='["/", "/srv/llama-rpc-cache"]'
-fi
+# Every node serves the model locally; both roles monitor the model store.
+MONITORED_PATHS='["/", "/srv/models"]'
 
 cat > "$CONFIG_FILE" <<CONFIG
 {
   "role": "$NODE_ROLE",
   "local_ip": "$LOCAL_IP",
   "peer_ip": "$PEER_IP",
+  "router_peer_ip": "$ROUTER_PEER_IP",
   "agent_bind": "$LOCAL_IP",
   "agent_port": $AGENT_PORT,
   "peer_agent_url": "$([ "$NODE_ROLE" = "server" ] && printf 'http://%s:%s' "$PEER_IP" "$AGENT_PORT" || true)",
   "peer_agent_token_file": "",
-  "llama_url": "$([ "$NODE_ROLE" = "server" ] && printf 'http://127.0.0.1:%s' "$LLAMA_PORT" || true)",
-  "rpc_port": $RPC_PORT,
+  "llama_url": "http://127.0.0.1:$LLAMA_PORT",
+  "llama_port": $LLAMA_PORT,
+  "peer_llama_url": "$([ "$NODE_ROLE" = "server" ] && printf 'http://%s:%s' "$ROUTER_PEER_IP" "$LLAMA_PORT" || true)",
   "iperf_port": $IPERF_PORT,
   "cluster_iface": "$CLUSTER_IFACE",
   "parallel_slots": $PARALLEL_SLOTS,
@@ -420,6 +419,34 @@ polkit.addRule(function(action, subject) {
 POLKIT
 chmod 0644 "$COMFYUI_RESTART_POLKIT_RULE"
 
+# Every node gets the controlled model-server restart helper so the
+# controller dashboard can restart either Signal server through the node
+# agent. The Gradio dashboard itself runs on the controller only.
+cat > /etc/systemd/system/$SERVER_RESTART_UNIT <<UNIT
+[Unit]
+Description=Controlled model server restart requested by the cluster dashboard
+ConditionPathExists=/etc/systemd/system/qwen3d8-server.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl restart qwen3d8-server.service
+UNIT
+
+install -d -m 0755 /etc/polkit-1/rules.d
+cat > "$SERVER_RESTART_POLKIT_RULE" <<POLKIT
+// Managed by $SCRIPT_NAME. Allow only the dashboard service account to start
+// the dedicated helper; the helper performs the privileged restart.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "$SERVER_RESTART_UNIT" &&
+        action.lookup("verb") == "start" &&
+        subject.user == "$SERVICE_USER") {
+        return polkit.Result.YES;
+    }
+});
+POLKIT
+chmod 0644 "$SERVER_RESTART_POLKIT_RULE"
+
 if [ "$NODE_ROLE" = "server" ]; then
   cat > /etc/systemd/system/qwen3d8-dashboard.service <<UNIT
 [Unit]
@@ -447,34 +474,9 @@ LimitNOFILE=4096
 [Install]
 WantedBy=multi-user.target
 UNIT
-
-  cat > /etc/systemd/system/$SERVER_RESTART_UNIT <<UNIT
-[Unit]
-Description=Controlled Qwen server restart requested by the dashboard
-ConditionPathExists=/etc/systemd/system/qwen3d8-server.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/systemctl restart qwen3d8-server.service
-UNIT
-
-  cat > "$SERVER_RESTART_POLKIT_RULE" <<POLKIT
-// Managed by $SCRIPT_NAME. Allow only the dashboard service to start the
-// dedicated helper; the helper performs the privileged Qwen restart.
-polkit.addRule(function(action, subject) {
-    if (action.id == "org.freedesktop.systemd1.manage-units" &&
-        action.lookup("unit") == "$SERVER_RESTART_UNIT" &&
-        action.lookup("verb") == "start" &&
-        subject.user == "$SERVICE_USER") {
-        return polkit.Result.YES;
-    }
-});
-POLKIT
-  chmod 0644 "$SERVER_RESTART_POLKIT_RULE"
 else
   systemctl disable --now qwen3d8-dashboard.service >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/qwen3d8-dashboard.service
-  rm -f "/etc/systemd/system/$SERVER_RESTART_UNIT" "$SERVER_RESTART_POLKIT_RULE"
 fi
 
 systemctl daemon-reload

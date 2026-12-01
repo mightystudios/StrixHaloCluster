@@ -10,6 +10,8 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
+import time
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,19 +29,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "peer_agent_url": "",
     "agent_token_file": "",
     "llama_url": "",
-    "rpc_port": 50053,
+    "llama_port": 8081,
+    "peer_llama_url": "",
+    "router_peer_ip": "",
     "iperf_port": 5201,
     "cluster_iface": "usb4llm0",
-    "parallel_slots": 2,
+    "parallel_slots": 1,
     "context_per_slot": 524288,
     "native_context_per_slot": 262144,
     "context_scaling": "yarn",
     "yarn_rope_scale": 2.0,
     "model_revision": "",
-    "tensor_split": "",
+    "model_quant": "",
+    "mtp_file": "",
     "kv_cache_type": "",
-    "expected_model_revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
-    "expected_tensor_split": "20,80",
+    "expected_model_revision": "main",
+    "expected_model_quant": "AP-Q5_K_M",
     "expected_kv_cache_type": "q8_0",
     "expected_parallel_slots": 0,
     "expected_context_per_slot": 0,
@@ -54,12 +59,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "iperf_duration": 10,
     "iperf_parallel": 4,
     "iperf_target_gbps": 8.0,
-    "paths": ["/", "/srv/models", "/srv/llama-rpc-cache"],
+    "paths": ["/", "/srv/models"],
     "services": [],
 }
 
 ENV_FILE = Path("/etc/qwen3d8/cluster.env")
 USB4_ENV_FILE = Path("/etc/default/usb4-cluster")
+DISK_PROGRESS_SAMPLE_LOCK = threading.Lock()
+DISK_PROGRESS_SAMPLE: dict[
+    str, tuple[int, float, float | None, float | None]
+] = {}
+DISK_SECTOR_SIZE_BYTES = 512
+MODEL_PROGRESS_SAMPLE_INTERVAL_SECONDS = 30.0
 
 
 def utc_now() -> str:
@@ -137,7 +148,9 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
                 "role": cluster_env.get("NODE_ROLE", config["role"]),
                 "local_ip": cluster_env.get("CLUSTER_LOCAL_IP", config["local_ip"]),
                 "peer_ip": cluster_env.get("CLUSTER_PEER_IP", config["peer_ip"]),
-                "rpc_port": _as_int(cluster_env.get("RPC_PORT"), config["rpc_port"]),
+                "router_peer_ip": cluster_env.get(
+                    "ROUTER_PEER_IP", config["router_peer_ip"]
+                ),
                 "llama_port": _as_int(cluster_env.get("LLAMA_PORT"), 8081),
                 "parallel_slots": _as_int(
                     cluster_env.get("PARALLEL_SLOTS"), config["parallel_slots"]
@@ -163,7 +176,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
                 "model_quant": cluster_env.get("MODEL_QUANT", ""),
                 "model_alias": cluster_env.get("MODEL_ALIAS", ""),
                 "model_revision": cluster_env.get("MODEL_REVISION", ""),
-                "tensor_split": cluster_env.get("TENSOR_SPLIT", ""),
+                "mtp_file": cluster_env.get("MTP_FILE", ""),
                 "kv_cache_type": cluster_env.get("KV_CACHE_TYPE", ""),
             }
         )
@@ -188,13 +201,17 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
             raise ValueError(f"dashboard config {path} must contain a JSON object")
         config.update(file_config)
 
+    installed_quant = cluster_env.get("MODEL_QUANT")
+    if installed_quant:
+        config["expected_model_quant"] = installed_quant
+
     config["role"] = str(config.get("role", "server"))
     config["local_ip"] = str(config.get("local_ip", ""))
     config["peer_ip"] = str(config.get("peer_ip", ""))
     config["agent_port"] = _as_int(config.get("agent_port"), 8765)
-    config["rpc_port"] = _as_int(config.get("rpc_port"), 50053)
+    config["llama_port"] = _as_int(config.get("llama_port"), 8081)
     config["iperf_port"] = _as_int(config.get("iperf_port"), 5201)
-    config["parallel_slots"] = _as_int(config.get("parallel_slots"), 2)
+    config["parallel_slots"] = _as_int(config.get("parallel_slots"), 1)
     config["context_per_slot"] = _as_int(
         config.get("context_per_slot"), 524288
     )
@@ -206,7 +223,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     ).lower()
     config["yarn_rope_scale"] = _as_float(config.get("yarn_rope_scale"), 0.0)
     config["model_revision"] = str(config.get("model_revision", ""))
-    config["tensor_split"] = str(config.get("tensor_split", ""))
+    config["model_quant"] = str(config.get("model_quant", ""))
     config["kv_cache_type"] = str(config.get("kv_cache_type", ""))
     expected_parallel = _as_int(config.get("expected_parallel_slots"), 0)
     config["expected_parallel_slots"] = (
@@ -274,10 +291,22 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         config.get("agent_bind") or config.get("local_ip") or "127.0.0.1"
     )
 
-    if not config.get("llama_url") and config["role"] == "server":
+    if not config.get("llama_url"):
+        # Every node serves locally in the per-node Signal topology.
         config["llama_url"] = (
             f"http://127.0.0.1:{_as_int(config.get('llama_port'), 8081)}"
         )
+    if (
+        config["role"] == "server"
+        and not config.get("peer_llama_url")
+    ):
+        peer_target = str(
+            config.get("router_peer_ip") or config.get("peer_ip") or ""
+        )
+        if peer_target:
+            config["peer_llama_url"] = (
+                f"http://{peer_target}:{_as_int(config.get('llama_port'), 8081)}"
+            )
     if (
         config["role"] == "server"
         and not config.get("peer_agent_url")
@@ -295,30 +324,22 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
             ]
         else:
             config["services"] = [
-                "qwen3d8-rpc.service",
+                "qwen3d8-server.service",
                 "comfyui.service",
             ]
     if not isinstance(config["paths"], list):
         config["paths"] = list(DEFAULT_CONFIG["paths"])
+    config["paths"] = [
+        path for path in config["paths"] if path != "/srv/llama-rpc-cache"
+    ]
     model_file = str(config.get("model_file", ""))
     model_storage = ""
     if model_file:
         model_storage = str(Path(model_file).parent.parent)
-    if config["role"] == "server":
-        config["paths"] = [
-            path for path in config["paths"] if path != "/srv/llama-rpc-cache"
-        ]
-    else:
-        config["paths"] = [
-            path
-            for path in config["paths"]
-            if path not in {"/srv/models", model_storage}
-        ]
-        if "/srv/llama-rpc-cache" not in config["paths"]:
-            config["paths"].append("/srv/llama-rpc-cache")
-    if model_storage and config["role"] == "server":
-        if model_storage not in config["paths"]:
-            config["paths"].append(model_storage)
+    if model_storage and model_storage not in config["paths"]:
+        config["paths"].append(model_storage)
+    if "/srv/models" not in config["paths"]:
+        config["paths"].append("/srv/models")
     return config
 
 
@@ -421,6 +442,60 @@ def _read_int(path: str | Path) -> int | None:
         return int(value)
     except ValueError:
         return None
+
+
+def _read_diskstat(path: str | Path) -> dict[str, int] | None:
+    try:
+        fields = Path(path).read_text(encoding="ascii").split()
+        if len(fields) < 7:
+            return None
+        return {
+            "sectors_read": int(fields[2]),
+            "sectors_written": int(fields[6]),
+        }
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _disk_read_progress(device: str, sectors_read: int) -> dict[str, Any]:
+    now = time.monotonic()
+    with DISK_PROGRESS_SAMPLE_LOCK:
+        previous = DISK_PROGRESS_SAMPLE.get(device)
+        if previous is None:
+            DISK_PROGRESS_SAMPLE[device] = (sectors_read, now, None, None)
+            return {
+                "device": device,
+                "sectors_read": sectors_read,
+                "sectors_per_second": None,
+                "sample_age_seconds": None,
+            }
+
+        previous_sectors, previous_time, last_rate, last_interval = previous
+        elapsed = now - previous_time
+        if elapsed < MODEL_PROGRESS_SAMPLE_INTERVAL_SECONDS:
+            return {
+                "device": device,
+                "sectors_read": sectors_read,
+                "sectors_per_second": last_rate,
+                "sample_age_seconds": round(elapsed, 1),
+                "rate_sample_interval_seconds": last_interval,
+            }
+
+        if elapsed > 0 and sectors_read >= previous_sectors:
+            last_rate = round((sectors_read - previous_sectors) / elapsed, 1)
+            last_interval = round(elapsed, 1)
+        else:
+            last_rate = None
+            last_interval = None
+        DISK_PROGRESS_SAMPLE[device] = (sectors_read, now, last_rate, last_interval)
+
+    return {
+        "device": device,
+        "sectors_read": sectors_read,
+        "sectors_per_second": last_rate,
+        "sample_age_seconds": round(elapsed, 1),
+        "rate_sample_interval_seconds": last_interval,
+    }
 
 
 def _read_meminfo() -> dict[str, int]:
@@ -643,57 +718,6 @@ def local_tcp_listener(address: str, port: int) -> tuple[bool, str]:
     return False, f"no local listener on {address}:{port}"
 
 
-def _tcp_endpoint(value: str) -> tuple[str, str] | None:
-    endpoint = value.strip()
-    if endpoint.startswith("["):
-        closing = endpoint.rfind("]:")
-        if closing <= 1:
-            return None
-        return endpoint[1:closing], endpoint[closing + 2 :]
-
-    address, separator, port = endpoint.rpartition(":")
-    if not separator or not address or not port:
-        return None
-    return address, port
-
-
-def _established_tcp_connection(
-    local_address: str, peer_address: str, port: int
-) -> tuple[bool, str]:
-    try:
-        result = subprocess.run(
-            ["ss", "-Htn", "state", "established"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired) as exc:
-        return False, str(exc)
-    if result.returncode != 0:
-        return False, result.stderr.strip() or "ss failed"
-
-    expected_port = str(port)
-    for line in result.stdout.splitlines():
-        fields = line.split()
-        if len(fields) < 2:
-            continue
-        local_endpoint = _tcp_endpoint(fields[-2])
-        peer_endpoint = _tcp_endpoint(fields[-1])
-        if (
-            local_endpoint
-            and peer_endpoint
-            and local_endpoint[0] == local_address
-            and peer_endpoint == (peer_address, expected_port)
-        ):
-            return True, ""
-    return (
-        False,
-        "no established TCP connection from "
-        f"{local_address} to {peer_address}:{port}",
-    )
-
-
 def collect_network(
     config: dict[str, Any], role: str | None = None
 ) -> dict[str, Any]:
@@ -703,22 +727,49 @@ def collect_network(
         result["operstate"] = _read_text(f"/sys/class/net/{iface}/operstate") or "missing"
         result["mtu"] = _read_int(f"/sys/class/net/{iface}/mtu")
         result["speed_mbps"] = _read_int(f"/sys/class/net/{iface}/speed")
-    rpc_port = _as_int(config.get("rpc_port"), 50053)
+    llama_port = _as_int(config.get("llama_port"), 8081)
     local_ip = str(config.get("local_ip", ""))
-    peer_ip = str(config.get("peer_ip", ""))
-    if role == "peer":
-        reachable, error = local_tcp_listener(local_ip, rpc_port)
-        result["rpc_reachable"] = reachable
-        if error:
-            result["rpc_error"] = error
-    elif peer_ip:
-        reachable, error = _established_tcp_connection(
-            local_ip, peer_ip, rpc_port
-        )
-        result["rpc_reachable"] = reachable
-        if error:
-            result["rpc_error"] = error
+    listener_address = local_ip or "0.0.0.0"
+    reachable, error = local_tcp_listener(listener_address, llama_port)
+    result["llama_listener"] = reachable
+    result["llama_port"] = llama_port
+    if error:
+        result["llama_listener_error"] = error
     return result
+
+
+def _model_volume_read_progress(model_file: Any) -> dict[str, Any] | None:
+    path = str(model_file or "")
+    if not path:
+        return None
+    try:
+        device = os.stat(path).st_dev
+        major, minor = os.major(device), os.minor(device)
+        stat_path = Path(f"/sys/dev/block/{major}:{minor}/stat")
+        fields = stat_path.read_text(encoding="ascii").split()
+        sectors_read = int(fields[2])
+    except (OSError, ValueError, IndexError):
+        return None
+
+    sample = _disk_read_progress(f"{major}:{minor}", sectors_read)
+    if sample.get("sectors_per_second") is None:
+        return sample
+    sample["device"] = stat_path.parent.resolve().name
+    sample["sectors_read_per_minute"] = (
+        round(sample["sectors_per_second"] * 60, 1)
+        if isinstance(sample.get("sectors_per_second"), (int, float))
+        else None
+    )
+    sample["mib_per_minute"] = (
+        round(
+            sample["sectors_read_per_minute"] * DISK_SECTOR_SIZE_BYTES / (1024**2),
+            1,
+        )
+        if isinstance(sample.get("sectors_read_per_minute"), (int, float))
+        else None
+    )
+    sample["metric"] = "block-device reads, not model-specific bytes"
+    return sample
 
 
 def collect_llama(config: dict[str, Any]) -> dict[str, Any]:
@@ -731,6 +782,13 @@ def collect_llama(config: dict[str, Any]) -> dict[str, Any]:
     result["health"] = {"status_code": health_status, "body": health_body}
     if health_status != 200:
         result["ready"] = False
+        health_error = _mapping(health_body.get("error")) if isinstance(health_body, dict) else {}
+        message = str(health_error.get("message", ""))
+        result["state"] = "loading" if "loading model" in message.lower() else "unavailable"
+        if result["state"] == "loading":
+            progress = _model_volume_read_progress(config.get("model_file"))
+            if progress:
+                result["load_progress"] = progress
         return result
 
     props_status, props_body = http_json(f"{base_url}/props", timeout=5)
@@ -798,14 +856,17 @@ def collect_node_snapshot(
 
     errors: list[str] = []
     if llama and not llama.get("ready", False):
-        errors.append("llama-server is not ready")
-    if node_role == "peer":
-        rpc_state = services.get("qwen3d8-rpc.service", {})
-        if rpc_state and not rpc_state.get("active", False):
-            errors.append("qwen3d8-rpc.service is not active")
-    if network.get("rpc_reachable") is False:
+        if llama.get("state") == "loading":
+            errors.append("llama-server is loading the model")
+        else:
+            errors.append("llama-server is not ready")
+    server_state = services.get("qwen3d8-server.service", {})
+    if server_state and not server_state.get("active", False):
+        errors.append("qwen3d8-server.service is not active")
+    if network.get("llama_listener") is False:
         errors.append(
-            f"RPC endpoint is unreachable: {network.get('rpc_error', 'connection failed')}"
+            "local llama-server listener is unavailable: "
+            f"{network.get('llama_listener_error', 'no listener')}"
         )
     if network.get("operstate") not in {None, "up", "unknown"}:
         errors.append(f"{network['interface']} is {network['operstate']}")
@@ -826,6 +887,8 @@ def collect_node_snapshot(
         except (IndexError, ValueError):
             uptime_seconds = None
 
+    disk_usage = collect_disk_usage(list(config.get("paths", [])))
+
     return {
         "schema_version": 1,
         "collected_at": utc_now(),
@@ -837,7 +900,7 @@ def collect_node_snapshot(
         "temperatures": collect_temperatures(),
         "fans": collect_fans(),
         "gpu_memory": collect_gpu_memory(),
-        "disk": collect_disk_usage(list(config.get("paths", []))),
+        "disk": disk_usage,
         "users": {
             **users,
             "active_inference": active_slots,
@@ -851,6 +914,11 @@ def collect_node_snapshot(
         "load_average": load_average,
         "uptime_seconds": uptime_seconds,
         "inference": llama,
+        "model_load_progress": (
+            llama.get("load_progress")
+            if isinstance(llama, dict) and isinstance(llama.get("load_progress"), dict)
+            else None
+        ),
     }
 
 

@@ -27,64 +27,73 @@ ROCM_DEV_PKG="${ROCM_DEV_PKG:-}"
 GTT_GIB="${GTT_GIB:-120}"
 
 LLAMA_CPP_REPO="${LLAMA_CPP_REPO:-https://github.com/ggml-org/llama.cpp}"
-LLAMA_CPP_TAG="${LLAMA_CPP_TAG:-v0.4.0}"
-LLAMA_CPP_COMMIT="${LLAMA_CPP_COMMIT:-427291b5b34cd914a31b3fd3b61a68f6184f4b9f}"
+# Per-node serving with MTP requires a llama.cpp build with --spec-type
+# draft-mtp. The default follows mainline main; pin LLAMA_CPP_TAG and
+# LLAMA_CPP_COMMIT together for a reproducible deployment.
+LLAMA_CPP_TAG="${LLAMA_CPP_TAG:-main}"
+LLAMA_CPP_COMMIT="${LLAMA_CPP_COMMIT:-main}"
 LLAMA_SRC="${LLAMA_SRC:-/opt/llama.cpp-qwen3d8}"
 LLAMA_BUILD="${LLAMA_BUILD:-$LLAMA_SRC/build}"
 
 LLAMA_USER="${LLAMA_USER:-llama}"
 LLAMA_HOME="${LLAMA_HOME:-/var/lib/llama}"
 MODEL_ROOT="${MODEL_ROOT:-/srv/models/Qwen3.8-Flash-Next}"
-QUANT="${QUANT:-Q4}"
+# The controller owns the model artifacts; the peer mounts this path read-only over USB4 NFS.
+# Signal is a minimally invasive fine-tune of Qwen3.8-Flash-Next tuned for
+# agentic coding: MTP draft acceptance rises from 69% to 90%, and answers
+# drop hesitation tokens. Tiers are single-file Agention Precision GGUFs with
+# the n-gram table resident on disk under mmap.
+QUANT="${QUANT:-Q5}"
 MODEL_QUANT=""
 MODEL_DIR=""
 MODEL_FILE=""
-MODEL_REPO="${MODEL_REPO:-unsloth/Qwen3.8-Flash-Next-GGUF}"
-MODEL_REVISION="${MODEL_REVISION:-f5d175de2cf7f720d45d6064019a81fcf056e986}"
+MODEL_SHA256=""
+MODEL_REPO="${MODEL_REPO:-agentionai/Signal-3.8-Flash-Next-GGUF}"
+MODEL_REVISION="${MODEL_REVISION:-main}"
 MODEL_EXPECTED_BYTES=""
-MODEL_SHARD_COUNT=""
-MODEL_MEMORY_ESTIMATE_GIB=""
+MODEL_RESIDENT_ESTIMATE_GIB=""
 MODEL_ARTIFACT_GIB=""
 MODEL_ALIAS=""
 MMPROJ_FILE=""
-MMPROJ_EXPECTED_BYTES=904004000
-MMPROJ_SHA256="1f7b7f0b984cf065c604360c29c8098362ed61b290db0ff12c6f360bb1a8a980"
+MMPROJ_EXPECTED_BYTES=904004128
+MMPROJ_SHA256="f456cd796fdbdef0cadb22710b54e0071b6cdf22c07963365baa898267aec517"
 MMPROJ_MEMORY_ESTIMATE_GIB=1
+MTP_REPO="${MTP_REPO:-agentionai/Qwen3.8-Flash-Next-MTP-Q8_0-GGUF}"
+MTP_FILE=""
+MTP_EXPECTED_BYTES=4135893408
+MTP_SHA256="554f3d1230cc1a8e2d63e3322f113218f3e052156d98328e9f21fb97db48af7f"
+MTP_MEMORY_ESTIMATE_GIB=4
+MTP_DRAFT_N_MAX="${MTP_DRAFT_N_MAX:-4}"
 HF_TOOLS_VENV="${HF_TOOLS_VENV:-/opt/qwen3d8-hf-tools}"
-LARGE_QUANT_BLOCKER_SOURCE="${LARGE_QUANT_BLOCKER_SOURCE:-https://github.com/ggml-org/llama.cpp/issues/27865#issuecomment-5551333251}"
-MODEL_SIZE_SOURCE="${MODEL_SIZE_SOURCE:-https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/$MODEL_REVISION}"
+MODEL_SIZE_SOURCE="${MODEL_SIZE_SOURCE:-https://huggingface.co/$MODEL_REPO/tree/main}"
 CONFIG_ROOT="/etc/qwen3d8"
 
-RPC_CACHE="${RPC_CACHE:-/srv/llama-rpc-cache}"
-RPC_CACHE_ENABLED="${RPC_CACHE_ENABLED:-0}"
-RPC_CACHE_MIN_GIB="${RPC_CACHE_MIN_GIB:-}"
-RPC_PORT="${RPC_PORT:-50053}"
 LLAMA_PORT="${LLAMA_PORT:-8081}"
+ROUTER_PEER_IP=""
 WEBUI_HOST_PORT="${WEBUI_HOST_PORT:-3000}"
 NGINX_PORT="${NGINX_PORT:-80}"
 
-PARALLEL_SLOTS="${PARALLEL_SLOTS:-2}"
+PARALLEL_SLOTS="${PARALLEL_SLOTS:-1}"
 CONTEXT_K="${CONTEXT_K:-}"
 LEGACY_CONTEXT_PER_SLOT="${CONTEXT_PER_SLOT:-}"
 CONTEXT_PER_SLOT=""
 NATIVE_CONTEXT_K=256
 NATIVE_CONTEXT_PER_SLOT=$((NATIVE_CONTEXT_K * 1024))
-MAX_Q4_CONTEXT_K=512
+MAX_CONTEXT_K=512
 CONTEXT_SCALING="native"
 YARN_ROPE_SCALE=""
 YARN_MODEL_CONTEXT_OVERRIDE=""
 YARN_SERVER_ARGS=""
 KV_CACHE_TYPE="${KV_CACHE_TYPE:-q8_0}"
-TENSOR_SPLIT="${TENSOR_SPLIT:-}"
-Q4_TWO_SLOT_BALANCE="20,80"
-HOST_BUFFER_ESTIMATE_GIB="${HOST_BUFFER_ESTIMATE_GIB:-60}"
-MIN_HEADROOM_GIB="${MIN_HEADROOM_GIB:-8}"
+SIGNAL_TEMPERATURE="${SIGNAL_TEMPERATURE:-0.6}"
+SIGNAL_TOP_P="${SIGNAL_TOP_P:-0.95}"
+SIGNAL_TOP_K="${SIGNAL_TOP_K:-20}"
+SIGNAL_MIN_P="${SIGNAL_MIN_P:-0.05}"
+ACTIVATION_BUFFER_ESTIMATE_GIB="${ACTIVATION_BUFFER_ESTIMATE_GIB:-6}"
+MIN_COMFYUI_HEADROOM_GIB="${MIN_COMFYUI_HEADROOM_GIB:-30}"
 KV_MEMORY_ESTIMATE_GIB=""
-TOTAL_DISTRIBUTED_ESTIMATE_GIB=""
-CONTROLLER_ESTIMATE_GIB=""
-PEER_ESTIMATE_GIB=""
-CONTROLLER_HEADROOM_GIB=""
-PEER_HEADROOM_GIB=""
+NODE_MEMORY_ESTIMATE_GIB=""
+NODE_HEADROOM_GIB=""
 
 OPENWEBUI_IMAGE="${OPENWEBUI_IMAGE:-ghcr.io/open-webui/open-webui:main}"
 OPENWEBUI_CONTAINER="${OPENWEBUI_CONTAINER:-open-webui}"
@@ -135,52 +144,54 @@ usage() {
 Usage:
   sudo bash $SCRIPT_NAME --role <server|peer> [options]
 
+Topology: each node serves Signal-3.8-Flash-Next with one
+$KV_CACHE_TYPE KV, $PARALLEL_SLOTS-slot llama-server and an MTP draft head.
+The controller downloads and stores the model artifacts once; the peer reads
+the controller's model directory over read-only NFS on USB4. Both nodes load
+the model into their own GTT window. The controller also runs Nginx and
+Open WebUI and routes the shared /v1 endpoint across both nodes.
+
 Recommended order:
   1. Run --role server on the controller.
-  2. Run --role peer on the RPC worker.
+  2. Run --role peer on the second node.
   3. Reboot both nodes if requested.
 
 The same script is used on both nodes so ROCm and llama.cpp remain identical.
 
 Options:
-  --role <server|peer>       Controller/API node or RPC worker
-  --quant <Q4|Q5|Q6>        Model quantization (default: Q4)
-  --parallel <slots>         Concurrent Qwen inference slots (default: $PARALLEL_SLOTS)
-  --balance <a,b>            Controller,peer ratio (default: Q4 with two slots
-                             uses $Q4_TWO_SLOT_BALANCE; other profiles are computed)
-  --context <K>              Context per slot in Ki-tokens; 256 = 262,144 tokens
-                             (default: Q4 = 512; Q5/Q6 = 256)
-                             Q4 contexts above 256 use YaRN automatically;
-                             Q5 and Q6 are limited to the native 256 Ki context.
+  --role <server|peer>       Router/API node or second inference node
+  --quant <Q4|Q5>            Signal tier: Q4 = AP-Q4_K_XL, Q5 = AP-Q5_K_M
+                             (default: Q5)
+  --parallel <slots>         Local inference slots per node (default: $PARALLEL_SLOTS)
+  --context <K>              Context per slot in Ki-tokens; 256 = 262,144
+                             tokens (default: 512). Contexts above the native
+                             256 Ki use 2x YaRN automatically.
   --user <name>              Desktop account passed to setup-environment.sh
   --password-file <path>     Password file passed to setup-environment.sh
-  --model-root <path>        Controller model root (default: $MODEL_ROOT)
-  --rpc-cache <path>         Optional peer RPC cache path (default: $RPC_CACHE)
-  --enable-rpc-cache         Enable the optional peer RPC disk cache
+  --model-root <path>        Shared model path (controller exports; peer mounts read-only)
+  --peer-host <ip>           Router target for the peer llama-server
+                             (default: the peer USB4 address)
   --gtt-gib <gib>            TTM/GTT mapping limit (default: $GTT_GIB)
-  --kv-cache <type>          llama.cpp K/V cache type (default: $KV_CACHE_TYPE)
-  --tensor-split <a,b>       Alias for --balance
+  --kv-cache <type>          llama.cpp K/V cache type (default: $KV_CACHE_TYPE;
+                             Signal requires q8_0 or f16 for long traces)
+  --draft-n-max <n>          MTP draft tokens per step (default: $MTP_DRAFT_N_MAX)
+  --llama-tag <ref>          llama.cpp release tag to build (default: $LLAMA_CPP_TAG)
+  --llama-commit <sha|ref>   llama.cpp commit to check out (default: $LLAMA_CPP_COMMIT)
   --skip-foundation          Do not run setup-environment.sh
   --skip-rocm                Do not install ROCm
   --skip-memory              Do not configure TTM/GTT
   --skip-build               Do not build llama.cpp
-  --skip-model               Do not download the model or vision projector;
-                             the controller requires an existing projector
+  --skip-model               Skip downloading and validating model artifacts;
+                             the peer still mounts the controller's model store
   --no-webui                 Do not install Docker, Open WebUI, or Nginx
   -h, --help                 Show this help
 
 Planning values:
-  Q4 = 110 GiB, Q5 = 150 GiB, Q6 = 160 GiB.
-  Controller-only Gated DeltaNet host buffer allowance = 60 GiB.
-  The Q4 default profile uses two 512 Ki slots, $KV_CACHE_TYPE KV, and balance
-  $Q4_TWO_SLOT_BALANCE to reserve controller headroom for ComfyUI. Other
-  profiles compute a balance from estimated use.
-
-Known upstream-tracker report:
-  A non-maintainer user reported that Qwen3.8 Q5/Q6 RPC on two gfx1151 nodes
-  exhausted the controller because an approximately 52 GiB Gated DeltaNet host
-  buffer was not distributed. This is not a maintainer-confirmed limitation.
-  Source: $LARGE_QUANT_BLOCKER_SOURCE
+  Q4 = 95 GiB download / about 67 GiB resident (Signal AP figures).
+  Q5 = 104 GiB download / about 77 GiB resident (Signal AP figures).
+  Each node budgets one 512 Ki slot with $KV_CACHE_TYPE KV, the MTP draft
+  head, the vision projector, and activation buffers, then reserves at least
+  $MIN_COMFYUI_HEADROOM_GIB GiB of ComfyUI headroom.
 USAGE
 }
 
@@ -205,9 +216,24 @@ while [ "$#" -gt 0 ]; do
       PARALLEL_SLOTS="$2"
       shift
       ;;
-    --balance|--tensor-split)
+    --peer-host)
       need_arg "$1" "${2:-}"
-      TENSOR_SPLIT="$2"
+      ROUTER_PEER_IP="$2"
+      shift
+      ;;
+    --draft-n-max)
+      need_arg "$1" "${2:-}"
+      MTP_DRAFT_N_MAX="$2"
+      shift
+      ;;
+    --llama-tag)
+      need_arg "$1" "${2:-}"
+      LLAMA_CPP_TAG="$2"
+      shift
+      ;;
+    --llama-commit)
+      need_arg "$1" "${2:-}"
+      LLAMA_CPP_COMMIT="$2"
       shift
       ;;
     --context|--context-k)
@@ -230,13 +256,8 @@ while [ "$#" -gt 0 ]; do
       MODEL_ROOT="$2"
       shift
       ;;
-    --rpc-cache)
-      need_arg "$1" "${2:-}"
-      RPC_CACHE="$2"
-      shift
-      ;;
-    --enable-rpc-cache)
-      RPC_CACHE_ENABLED=1
+    --rpc-cache|--enable-rpc-cache|--balance|--tensor-split)
+      die "$1 was removed with the per-node Signal topology; rerun without it"
       ;;
     --gtt-gib)
       need_arg "$1" "${2:-}"
@@ -291,39 +312,32 @@ esac
 # 2. MODEL AND MEMORY PLAN
 # =============================================================================
 resolve_quant() {
-  # Exact byte totals come from the pinned Hugging Face repository tree.
-  # Planning sizes are each exact GiB total rounded upward to the next 10 GiB.
+  # Signal ships single-file Agention Precision tiers. Exact byte totals and
+  # sha256 sums come from the repository tree; resident figures are Signal's
+  # published VRAM estimates with the n-gram table served from disk.
   case "${QUANT^^}" in
-    Q4|Q4_K_XL|UD-Q4_K_XL)
+    Q4|AP-Q4_K_XL)
       QUANT=Q4
-      MODEL_QUANT=UD-Q4_K_XL
-      MODEL_SHARD_COUNT=4
-      MODEL_EXPECTED_BYTES=111334654778
-      MODEL_MEMORY_ESTIMATE_GIB=110
-      MODEL_FILE="$MODEL_ROOT/$MODEL_QUANT/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
+      MODEL_QUANT=AP-Q4_K_XL
+      MODEL_EXPECTED_BYTES=101142769984
+      MODEL_SHA256="427a7a10dd5a98d77c71be62a89d14e7408fc61a84c6efe889393852282cd3c6"
+      MODEL_RESIDENT_ESTIMATE_GIB=67
       ;;
-    Q5|Q5_K_XL|UD-Q5_K_XL)
+    Q5|AP-Q5_K_M)
       QUANT=Q5
-      MODEL_QUANT=UD-Q5_K_XL
-      MODEL_SHARD_COUNT=6
-      MODEL_EXPECTED_BYTES=158286406650
-      MODEL_MEMORY_ESTIMATE_GIB=150
-      MODEL_FILE="$MODEL_ROOT/$MODEL_QUANT/Qwen3.8-Flash-Next-UD-Q5_K_XL-00001-of-00006.gguf"
-      ;;
-    Q6|Q6_K_XL|UD-Q6_K_XL)
-      QUANT=Q6
-      MODEL_QUANT=UD-Q6_K_XL
-      MODEL_SHARD_COUNT=6
-      MODEL_EXPECTED_BYTES=169165382688
-      MODEL_MEMORY_ESTIMATE_GIB=160
-      MODEL_FILE="$MODEL_ROOT/$MODEL_QUANT/Qwen3.8-Flash-Next-UD-Q6_K_XL-00001-of-00006.gguf"
+      MODEL_QUANT=AP-Q5_K_M
+      MODEL_EXPECTED_BYTES=111209099392
+      MODEL_SHA256="8aa1262598ed6e85aa8c748b7912e8c30cd7a172fc04777864a6bd6163565667"
+      MODEL_RESIDENT_ESTIMATE_GIB=77
       ;;
     *)
-      die "--quant must be Q4, Q5, or Q6"
+      die "--quant must be Q4 or Q5 (Signal Agention Precision tiers)"
       ;;
   esac
   MODEL_DIR="$MODEL_ROOT/$MODEL_QUANT"
+  MODEL_FILE="$MODEL_DIR/Signal-3.8-Flash-Next-$MODEL_QUANT.gguf"
   MMPROJ_FILE="$MODEL_ROOT/mmproj-F16.gguf"
+  MTP_FILE="$MODEL_ROOT/mtp/Qwen3.8-Flash-Next-MTP-Q8_0.gguf"
   MODEL_ALIAS="qwen3.8-flash-next-${QUANT,,}"
   MODEL_ARTIFACT_GIB="$(
     awk -v bytes="$MODEL_EXPECTED_BYTES" \
@@ -357,103 +371,54 @@ estimate_kv_memory() {
 }
 
 compute_memory_plan() {
+  # Both nodes load the complete model into their own GTT window. The plan
+  # is identical on both nodes: resident weights + KV + MTP head + projector + activations,
+  # leaving the remainder of the GTT window for ComfyUI.
   estimate_kv_memory
-  TOTAL_DISTRIBUTED_ESTIMATE_GIB=$((MODEL_MEMORY_ESTIMATE_GIB + KV_MEMORY_ESTIMATE_GIB))
-
-  if [ -z "$TENSOR_SPLIT" ]; then
-    if [ "$QUANT" = "Q4" ] && [ "$PARALLEL_SLOTS" -eq 2 ]; then
-      TENSOR_SPLIT="$Q4_TWO_SLOT_BALANCE"
-    else
-      local controller_ratio
-      local peer_ratio
-      controller_ratio="$(
-        awk \
-          -v distributed="$TOTAL_DISTRIBUTED_ESTIMATE_GIB" \
-          -v host="$HOST_BUFFER_ESTIMATE_GIB" \
-          'BEGIN {
-            ratio = int(((distributed - host) / (2 * distributed)) * 100);
-            if (ratio < 1) ratio = 1;
-            if (ratio > 49) ratio = 49;
-            print ratio;
-          }'
-      )"
-      peer_ratio=$((100 - controller_ratio))
-      TENSOR_SPLIT="$controller_ratio,$peer_ratio"
-    fi
-  fi
-
-  local controller_ratio
-  local peer_ratio
-  local ratio_sum
-  controller_ratio="${TENSOR_SPLIT%%,*}"
-  peer_ratio="${TENSOR_SPLIT#*,}"
-  ratio_sum=$((controller_ratio + peer_ratio))
-  [ "$ratio_sum" -gt 0 ] || die "node balance must sum to more than zero"
-
-  CONTROLLER_ESTIMATE_GIB="$(
+  NODE_MEMORY_ESTIMATE_GIB="$(
     awk \
-      -v distributed="$TOTAL_DISTRIBUTED_ESTIMATE_GIB" \
-      -v ratio="$controller_ratio" \
-      -v total="$ratio_sum" \
-      -v host="$HOST_BUFFER_ESTIMATE_GIB" \
+      -v resident="$MODEL_RESIDENT_ESTIMATE_GIB" \
+      -v kv="$KV_MEMORY_ESTIMATE_GIB" \
+      -v mtp="$MTP_MEMORY_ESTIMATE_GIB" \
       -v projector="$MMPROJ_MEMORY_ESTIMATE_GIB" \
-      'BEGIN { printf "%.1f", distributed * ratio / total + host + projector }'
+      -v buffer="$ACTIVATION_BUFFER_ESTIMATE_GIB" \
+      'BEGIN { printf "%.1f", resident + kv + mtp + projector + buffer }'
   )"
-  PEER_ESTIMATE_GIB="$(
-    awk \
-      -v distributed="$TOTAL_DISTRIBUTED_ESTIMATE_GIB" \
-      -v ratio="$peer_ratio" \
-      -v total="$ratio_sum" \
-      'BEGIN { printf "%.1f", distributed * ratio / total }'
-  )"
-  CONTROLLER_HEADROOM_GIB="$(
-    awk -v limit="$GTT_GIB" -v used="$CONTROLLER_ESTIMATE_GIB" \
-      'BEGIN { printf "%.1f", limit - used }'
-  )"
-  PEER_HEADROOM_GIB="$(
-    awk -v limit="$GTT_GIB" -v used="$PEER_ESTIMATE_GIB" \
+  NODE_HEADROOM_GIB="$(
+    awk -v limit="$GTT_GIB" -v used="$NODE_MEMORY_ESTIMATE_GIB" \
       'BEGIN { printf "%.1f", limit - used }'
   )"
 
-  if awk -v value="$CONTROLLER_HEADROOM_GIB" 'BEGIN { exit !(value < 0) }'; then
-    die "balance $TENSOR_SPLIT estimates controller use at ${CONTROLLER_ESTIMATE_GIB} GiB, above the ${GTT_GIB} GiB limit"
+  if awk -v value="$NODE_HEADROOM_GIB" 'BEGIN { exit !(value < 0) }'; then
+    die "$MODEL_QUANT with a ${CONTEXT_K} Ki slot estimates ${NODE_MEMORY_ESTIMATE_GIB} GiB per node, above the ${GTT_GIB} GiB GTT limit; lower --context, use --quant Q4, or raise --gtt-gib"
   fi
-  if awk -v value="$PEER_HEADROOM_GIB" 'BEGIN { exit !(value < 0) }'; then
-    die "balance $TENSOR_SPLIT estimates peer use at ${PEER_ESTIMATE_GIB} GiB, above the ${GTT_GIB} GiB limit"
-  fi
-
-  if [ "$RPC_CACHE_ENABLED" = "1" ] && [ -z "$RPC_CACHE_MIN_GIB" ]; then
-    RPC_CACHE_MIN_GIB="$(
-      awk \
-        -v model="$MODEL_MEMORY_ESTIMATE_GIB" \
-        -v ratio="$peer_ratio" \
-        -v total="$ratio_sum" \
-        'BEGIN {
-          required = model * ratio / total + 20;
-          print int(required) + (required > int(required) ? 1 : 0);
-        }'
-    )"
+  if awk -v value="$NODE_HEADROOM_GIB" -v minimum="$MIN_COMFYUI_HEADROOM_GIB" \
+      'BEGIN { exit !(value < minimum) }'; then
+    warn "ComfyUI headroom is ${NODE_HEADROOM_GIB} GiB, below the requested ${MIN_COMFYUI_HEADROOM_GIB} GiB"
+    note_action "ComfyUI shares $NODE_HEADROOM_GIB GiB with Signal on each node; validate your heaviest workflow before production."
   fi
 }
 
 resolve_quant
 
 [ -n "$TARGET_USER" ] || die "could not determine the desktop account; pass --user"
-case "$RPC_CACHE_ENABLED" in
-  0|1) ;;
-  *) die "RPC_CACHE_ENABLED must be 0 or 1" ;;
-esac
 [[ "$GTT_GIB" =~ ^[0-9]+$ ]] || die "--gtt-gib must be a whole number"
-[[ "$HOST_BUFFER_ESTIMATE_GIB" =~ ^[0-9]+$ ]] \
-  || die "HOST_BUFFER_ESTIMATE_GIB must be a whole number"
-[[ "$MIN_HEADROOM_GIB" =~ ^[0-9]+$ ]] \
-  || die "MIN_HEADROOM_GIB must be a whole number"
-if [ -n "$RPC_CACHE_MIN_GIB" ]; then
-  [[ "$RPC_CACHE_MIN_GIB" =~ ^[0-9]+$ ]] \
-    || die "RPC_CACHE_MIN_GIB must be a whole number"
-fi
-[[ "$RPC_PORT" =~ ^[0-9]+$ ]] || die "RPC_PORT must be numeric"
+[[ "$ACTIVATION_BUFFER_ESTIMATE_GIB" =~ ^[0-9]+$ ]] \
+  || die "ACTIVATION_BUFFER_ESTIMATE_GIB must be a whole number"
+[[ "$MIN_COMFYUI_HEADROOM_GIB" =~ ^[0-9]+$ ]] \
+  || die "MIN_COMFYUI_HEADROOM_GIB must be a whole number"
 [[ "$LLAMA_PORT" =~ ^[0-9]+$ ]] || die "LLAMA_PORT must be numeric"
+[[ "$MTP_DRAFT_N_MAX" =~ ^[0-9]+$ ]] \
+  && [ "$MTP_DRAFT_N_MAX" -ge 1 ] \
+  && [ "$MTP_DRAFT_N_MAX" -le 8 ] \
+  || die "--draft-n-max must be between 1 and 8"
+[[ "$SIGNAL_TEMPERATURE" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+  || die "SIGNAL_TEMPERATURE must be numeric"
+[[ "$SIGNAL_TOP_P" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+  || die "SIGNAL_TOP_P must be numeric"
+[[ "$SIGNAL_TOP_K" =~ ^[0-9]+$ ]] || die "SIGNAL_TOP_K must be a whole number"
+[[ "$SIGNAL_MIN_P" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+  || die "SIGNAL_MIN_P must be numeric"
 [[ "$PARALLEL_SLOTS" =~ ^[0-9]+$ ]] \
   && [ "$PARALLEL_SLOTS" -ge 1 ] \
   && [ "$PARALLEL_SLOTS" -le 32 ] \
@@ -466,20 +431,14 @@ if [ -z "$CONTEXT_K" ]; then
       || die "CONTEXT_PER_SLOT must be a whole multiple of 1024 tokens"
     CONTEXT_K=$((LEGACY_CONTEXT_PER_SLOT / 1024))
   else
-    if [ "$QUANT" = "Q4" ]; then
-      CONTEXT_K=512
-    else
-      CONTEXT_K="$NATIVE_CONTEXT_K"
-    fi
+    CONTEXT_K=512
   fi
 fi
 [[ "$CONTEXT_K" =~ ^[0-9]+$ ]] || die "--context must be a whole Ki-token value"
-[ "$CONTEXT_K" -ge 1 ] && [ "$CONTEXT_K" -le "$MAX_Q4_CONTEXT_K" ] \
-  || die "--context must be between 1 and $MAX_Q4_CONTEXT_K Ki-tokens"
+[ "$CONTEXT_K" -ge 1 ] && [ "$CONTEXT_K" -le "$MAX_CONTEXT_K" ] \
+  || die "--context must be between 1 and $MAX_CONTEXT_K Ki-tokens"
 CONTEXT_PER_SLOT=$((CONTEXT_K * 1024))
 if [ "$CONTEXT_K" -gt "$NATIVE_CONTEXT_K" ]; then
-  [ "$QUANT" = "Q4" ] \
-    || die "--context above $NATIVE_CONTEXT_K Ki-tokens is supported only with Q4"
   CONTEXT_SCALING="yarn"
   YARN_ROPE_SCALE="$(
     awk -v context="$CONTEXT_PER_SLOT" -v native="$NATIVE_CONTEXT_PER_SLOT" \
@@ -487,16 +446,14 @@ if [ "$CONTEXT_K" -gt "$NATIVE_CONTEXT_K" ]; then
   )"
   YARN_MODEL_CONTEXT_OVERRIDE="qwen4exp.context_length=int:$CONTEXT_PER_SLOT"
   YARN_SERVER_ARGS="--override-kv $YARN_MODEL_CONTEXT_OVERRIDE --rope-scaling yarn --rope-scale $YARN_ROPE_SCALE --yarn-orig-ctx $NATIVE_CONTEXT_PER_SLOT"
-  note_action "YaRN extends Qwen's native ${NATIVE_CONTEXT_K} Ki context; validate capacity and long-context quality before production use."
-fi
-if [ -n "$TENSOR_SPLIT" ]; then
-  [[ "$TENSOR_SPLIT" =~ ^[0-9]+,[0-9]+$ ]] \
-    || die "--balance must contain two positive integer proportions"
-  [ "${TENSOR_SPLIT%%,*}" -gt 0 ] && [ "${TENSOR_SPLIT#*,}" -gt 0 ] \
-    || die "--balance proportions must both be greater than zero"
+  note_action "YaRN extends the native ${NATIVE_CONTEXT_K} Ki context; validate long-context quality before production use."
 fi
 case "$KV_CACHE_TYPE" in
-  f16|bf16|q8_0|q4_0|q4_1|iq4_nl|q5_0|q5_1) ;;
+  f16|q8_0) ;;
+  q4_0|q4_1|iq4_nl|q5_0|q5_1)
+    warn "Signal guidance keeps the KV cache at q8_0 or f16; 4-bit value caches" \
+      && warn "can make long reasoning traces degenerate. Proceeding with $KV_CACHE_TYPE."
+    ;;
   *) die "unsupported KV cache type: $KV_CACHE_TYPE" ;;
 esac
 
@@ -504,7 +461,6 @@ compute_memory_plan
 
 for path in \
     "$MODEL_ROOT" \
-    "$RPC_CACHE" \
     "$LLAMA_SRC" \
     "$LLAMA_BUILD" \
     "$LLAMA_HOME" \
@@ -518,7 +474,6 @@ for path in \
       ;;
   esac
 done
-[ "$MODEL_ROOT" != "$RPC_CACHE" ] || die "MODEL_ROOT and RPC_CACHE must differ"
 [ "$LLAMA_SRC" != "$LLAMA_BUILD" ] || die "LLAMA_SRC and LLAMA_BUILD must differ"
 
 if [ "$RUN_FOUNDATION" = "1" ]; then
@@ -543,10 +498,15 @@ fi
   || die "USB4 role '${CLUSTER_ROLE:-unset}' does not match requested role '$NODE_ROLE'"
 [ -n "${CLUSTER_LOCAL_IP:-}" ] && [ -n "${CLUSTER_PEER_IP:-}" ] \
   || die "USB4 addresses are missing from /etc/default/usb4-cluster"
+[ -n "${CLUSTER_SERVER_IP:-}" ] \
+|| die "controller USB4 address is missing from /etc/default/usb4-cluster"
+ROUTER_PEER_IP="${ROUTER_PEER_IP:-$CLUSTER_PEER_IP}"
+[[ "$ROUTER_PEER_IP" =~ ^([0-9]{1,3}[.]){3}[0-9]{1,3}$|[A-Za-z0-9._-]+$ ]] \
+  || die "invalid --peer-host: $ROUTER_PEER_IP"
 
-log "Selected Qwen3.8 configuration"
-echo "  quant:                    $QUANT ($MODEL_QUANT)"
-echo "  parallel slots:           $PARALLEL_SLOTS"
+log "Selected Signal serving configuration"
+echo "  model:                    Signal-3.8-Flash-Next $MODEL_QUANT"
+echo "  parallel slots:           $PARALLEL_SLOTS per node"
 echo "  context per slot:         ${CONTEXT_K} Ki ($CONTEXT_PER_SLOT tokens)"
 if [ "$CONTEXT_SCALING" = "yarn" ]; then
   echo "  context scaling:          YaRN ${YARN_ROPE_SCALE}x from ${NATIVE_CONTEXT_PER_SLOT} tokens"
@@ -555,36 +515,15 @@ else
   echo "  context scaling:          native"
 fi
 echo "  exact artifact:           $MODEL_ARTIFACT_GIB GiB"
-echo "  rounded model budget:     $MODEL_MEMORY_ESTIMATE_GIB GiB"
+echo "  resident estimate:        $MODEL_RESIDENT_ESTIMATE_GIB GiB (n-gram table on disk)"
 echo "  KV cache:                 $KV_CACHE_TYPE ($KV_MEMORY_ESTIMATE_GIB GiB estimate)"
-echo "  controller-only buffer:   $HOST_BUFFER_ESTIMATE_GIB GiB"
+echo "  MTP draft head:           Q8_0, n max $MTP_DRAFT_N_MAX ($MTP_MEMORY_ESTIMATE_GIB GiB)"
 echo "  vision projector:         $MMPROJ_MEMORY_ESTIMATE_GIB GiB weight estimate"
-echo "  balance:                  $TENSOR_SPLIT (controller,peer)"
-echo "  estimated controller use: $CONTROLLER_ESTIMATE_GIB GiB"
-echo "  estimated peer use:       $PEER_ESTIMATE_GIB GiB"
-echo "  estimated headroom:       controller $CONTROLLER_HEADROOM_GIB GiB, peer $PEER_HEADROOM_GIB GiB"
-if [ "$RPC_CACHE_ENABLED" = "1" ]; then
-  echo "  peer RPC disk cache:       enabled; at least $RPC_CACHE_MIN_GIB GiB"
-else
-  echo "  peer RPC disk cache:       disabled"
-fi
-echo "  artifact source:           $MODEL_SIZE_SOURCE"
-echo "  host-buffer source:        $LARGE_QUANT_BLOCKER_SOURCE"
-
-if awk -v value="$CONTROLLER_HEADROOM_GIB" -v minimum="$MIN_HEADROOM_GIB" \
-    'BEGIN { exit !(value < minimum) }'; then
-  warn "controller estimated headroom is below ${MIN_HEADROOM_GIB} GiB"
-fi
-if awk -v value="$PEER_HEADROOM_GIB" -v minimum="$MIN_HEADROOM_GIB" \
-    'BEGIN { exit !(value < minimum) }'; then
-  warn "peer estimated headroom is below ${MIN_HEADROOM_GIB} GiB"
-fi
-
-if [ "$QUANT" != "Q4" ]; then
-  warn "$QUANT is experimental on this exact two-node RPC topology."
-  warn "A non-maintainer upstream-tracker report describes a controller OOM from a"
-  warn "non-distributed Gated DeltaNet host buffer: $LARGE_QUANT_BLOCKER_SOURCE"
-fi
+echo "  sampling defaults:        temp $SIGNAL_TEMPERATURE top-p $SIGNAL_TOP_P top-k $SIGNAL_TOP_K min-p $SIGNAL_MIN_P"
+echo "  estimated node use:       $NODE_MEMORY_ESTIMATE_GIB GiB"
+echo "  estimated ComfyUI space:  $NODE_HEADROOM_GIB GiB of the $GTT_GIB GiB GTT window"
+echo "  router peer target:       $ROUTER_PEER_IP:$LLAMA_PORT"
+echo "  artifact source:          $MODEL_SIZE_SOURCE"
 
 # =============================================================================
 # 3. FOUNDATION AND BUILD PREREQUISITES
@@ -784,11 +723,13 @@ configure_ttm
 # =============================================================================
 # 5. LLAMA.CPP BUILD
 # =============================================================================
-# Vendored source patches applied to the pinned llama.cpp checkout; see
-# patches/README.md for what each one does and why. build_llama_cpp resets the
-# checkout to the pristine pinned commit before calling this, so patches are
-# re-applied from a clean base on every run regardless of prior runs or edits
-# to the patch files themselves.
+# Vendored source patches applied to the llama.cpp checkout; see
+# patches/README.md for what each one does and why. Patches target a specific
+# historical commit, so a floating LLAMA_CPP_COMMIT (the default: main) may
+# not accept them. Each patch is checked individually: it is applied when it
+# applies cleanly, otherwise it is skipped with a loud warning. RPC-serving
+# patches are always skipped because this topology no longer runs
+# ggml-rpc-server. build_llama_cpp resets the checkout before calling this.
 apply_llama_patches() {
   local patch_dir="$SCRIPT_DIR/patches"
   [ -d "$patch_dir" ] || return 0
@@ -796,35 +737,86 @@ apply_llama_patches() {
   local patch
   for patch in "$patch_dir"/*.patch; do
     [ -e "$patch" ] || continue
-    git -C "$LLAMA_SRC" apply "$patch" \
-      || die "$(basename "$patch") does not apply to llama.cpp commit $LLAMA_CPP_COMMIT; refresh the patch"
-    ok "applied $(basename "$patch")"
+    case "$(basename "$patch")" in
+      *rpc-cache*)
+        ok "skipped $(basename "$patch") (RPC serving is not used)"
+        continue
+        ;;
+    esac
+    if git -C "$LLAMA_SRC" apply --check "$patch" >/dev/null 2>&1; then
+      git -C "$LLAMA_SRC" apply "$patch" \
+        || die "$(basename "$patch") passed --check but failed to apply"
+      ok "applied $(basename "$patch")"
+    elif [ "$LLAMA_CPP_COMMIT" = "main" ] \
+        || ! [[ "$LLAMA_CPP_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+      warn "$(basename "$patch") does not apply to $LLAMA_CPP_COMMIT; skipped"
+      note_action "Verify the upstream issue behind $(basename "$patch") before trusting a build without it."
+    else
+      die "$(basename "$patch") does not apply to pinned llama.cpp commit $LLAMA_CPP_COMMIT; refresh the patch"
+    fi
   done
+}
+
+require_llama_options() {
+  # Signal's recipe needs draft-MTP, and the 512 Ki slot needs YaRN plumbing.
+  # Fail early with the exact missing option instead of at service start.
+  local llama_help
+  llama_help="$(/usr/local/bin/llama-server --help 2>&1)" \
+    || die "could not run llama-server --help"
+
+  local option
+  local missing=0
+  for option in \
+      --ctx-size --override-kv --rope-scaling --rope-scale --yarn-orig-ctx \
+      --spec-type --model-draft --spec-draft-n-max \
+      --no-spec-draft-backend-sampling \
+      --temp --top-p --top-k --min-p --kv-unified-per-slot; do
+    grep -F -- "$option" <<<"$llama_help" >/dev/null \
+      || { warn "installed llama-server lacks option: $option"; missing=1; }
+  done
+  [ "$missing" -eq 0 ] \
+    || die "this llama.cpp build cannot run the Signal MTP recipe; set --llama-tag/--llama-commit to a newer mainline build with --spec-type draft-mtp support"
+  grep -F -- "draft-mtp" <<<"$llama_help" >/dev/null \
+    || die "this llama.cpp build does not list draft-mtp spec types"
+  ok "llama-server supports the Signal draft-MTP and YaRN options"
 }
 
 build_llama_cpp() {
   [ "$BUILD_LLAMA_CPP" = "1" ] || return 0
 
-  log "Building llama.cpp $LLAMA_CPP_TAG for $ROCM_GFX with HIP and RPC"
+  log "Building llama.cpp $LLAMA_CPP_TAG ($LLAMA_CPP_COMMIT) for $ROCM_GFX with HIP"
 
   if [ -d "$LLAMA_SRC/.git" ]; then
-    git -C "$LLAMA_SRC" fetch --tags --prune
+    git -C "$LLAMA_SRC" fetch --tags --prune origin
+    git -C "$LLAMA_SRC" fetch origin "$LLAMA_CPP_COMMIT" 2>/dev/null \
+      || git -C "$LLAMA_SRC" remote update --prune || true
   elif [ -e "$LLAMA_SRC" ]; then
     die "$LLAMA_SRC exists but is not a llama.cpp checkout"
   else
     git clone "$LLAMA_CPP_REPO" "$LLAMA_SRC"
   fi
 
-  git -C "$LLAMA_SRC" checkout --detach "$LLAMA_CPP_COMMIT"
+  local checkout_ref="$LLAMA_CPP_COMMIT"
+  if [ "$checkout_ref" = "main" ] \
+      && ! git -C "$LLAMA_SRC" rev-parse --verify "$checkout_ref^{commit}" >/dev/null 2>&1; then
+    checkout_ref="$(git -C "$LLAMA_SRC" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+    [ -n "$checkout_ref" ] \
+      || die "llama.cpp has no 'main' ref and its remote default branch could not be resolved"
+    ok "resolved default llama.cpp ref to $checkout_ref"
+  fi
+
+  git -C "$LLAMA_SRC" switch --discard-changes --detach "$checkout_ref"
   local actual_commit
   actual_commit="$(git -C "$LLAMA_SRC" rev-parse HEAD)"
-  [ "$actual_commit" = "$LLAMA_CPP_COMMIT" ] \
-    || die "llama.cpp checkout is $actual_commit instead of $LLAMA_CPP_COMMIT"
+  if [[ "$LLAMA_CPP_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    [ "$actual_commit" = "$LLAMA_CPP_COMMIT" ] \
+      || die "llama.cpp checkout is $actual_commit instead of $LLAMA_CPP_COMMIT"
+  fi
 
   # Discard any changes from a previous run's patches before reapplying, so
   # patch content can change across script versions without leaving the
   # checkout in a stale, partially-patched state.
-  git -C "$LLAMA_SRC" reset --hard "$LLAMA_CPP_COMMIT"
+  git -C "$LLAMA_SRC" reset --hard "$actual_commit"
   apply_llama_patches
 
   unset GGML_CUDA_ENABLE_UNIFIED_MEMORY
@@ -877,23 +869,90 @@ build_llama_cpp() {
     -DCMAKE_HIP_COMPILER="$hip_compiler" \
     -DCMAKE_HIP_COMPILER_ROCM_ROOT="$rocm_root" \
     -DGGML_HIP=ON \
-    -DGGML_RPC=ON \
+    -DGGML_RPC=OFF \
     -DGPU_TARGETS="$ROCM_GFX"
   cmake --build "$LLAMA_BUILD" --config Release -j "$(nproc)"
 
+  # Remove the obsolete dynamically loaded backend left by earlier RPC builds.
+  rm -f "$LLAMA_BUILD"/bin/libggml-rpc.so*
   [ -x "$LLAMA_BUILD/bin/llama-server" ] || die "llama-server was not built"
-  [ -x "$LLAMA_BUILD/bin/ggml-rpc-server" ] || die "ggml-rpc-server was not built"
 
   ln -sfn "$LLAMA_BUILD/bin/llama-server" /usr/local/bin/llama-server
-  ln -sfn "$LLAMA_BUILD/bin/ggml-rpc-server" /usr/local/bin/ggml-rpc-server
-  ok "llama.cpp binaries installed from commit $actual_commit"
+  ok "llama.cpp llama-server installed from commit $actual_commit"
 }
 
 build_llama_cpp
+require_llama_options
 
 # =============================================================================
-# 6. MODEL DOWNLOAD AND PEER CACHE
+# 6. SHARED MODEL STORE AND MODEL DOWNLOAD
 # =============================================================================
+configure_model_store() {
+  if [ "$NODE_ROLE" = "server" ]; then
+    log "Exporting the shared model store read-only to $CLUSTER_PEER_IP over USB4"
+    ufw allow in on "$CLUSTER_IFACE" from "$CLUSTER_PEER_IP" \
+      to "$CLUSTER_LOCAL_IP" port 2049 proto tcp >/dev/null
+    ufw default deny incoming >/dev/null
+    ufw default allow outgoing >/dev/null
+    yes | ufw --force enable >/dev/null 2>&1 || true
+    systemctl enable ufw.service >/dev/null 2>&1 || true
+    ufw reload >/dev/null 2>&1 || true
+
+    apt-get install -y nfs-kernel-server
+    install -d -m 0755 "$MODEL_ROOT"
+    install -d -m 0755 /etc/exports.d
+    cat > /etc/exports.d/qwen3d8-models.exports <<EXPORTS
+# Managed by $SCRIPT_NAME; the peer reads model artifacts from the controller.
+$MODEL_ROOT $CLUSTER_PEER_IP/32(ro,sync,no_subtree_check,root_squash)
+EXPORTS
+    chmod 0644 /etc/exports.d/qwen3d8-models.exports
+    systemctl enable nfs-server.service >/dev/null 2>&1 || true
+    systemctl restart nfs-server.service >/dev/null 2>&1 \
+      || systemctl start nfs-server.service >/dev/null 2>&1
+    exportfs -rav
+    systemctl is-active --quiet nfs-server.service \
+      || die "nfs-server is not active"
+    ok "$MODEL_ROOT exported read-only to $CLUSTER_PEER_IP"
+    return
+  fi
+
+  log "Mounting the controller model store from $CLUSTER_SERVER_IP over USB4"
+  apt-get install -y nfs-common
+  install -d -m 0755 "$(dirname "$MODEL_ROOT")"
+  mountpoint -q "$MODEL_ROOT" 2>/dev/null || install -d -m 0755 "$MODEL_ROOT"
+
+  sed -i '\%^# >>> qwen3d8 shared model store%,\%^# <<< qwen3d8 shared model store%d' /etc/fstab
+  sed -i "\\#[[:space:]]${MODEL_ROOT}[[:space:]]#d" /etc/fstab
+  cat >> /etc/fstab <<FSTAB
+# >>> qwen3d8 shared model store (managed by $SCRIPT_NAME) >>>
+$CLUSTER_SERVER_IP:$MODEL_ROOT $MODEL_ROOT nfs4 ro,_netdev,noatime,nofail,nconnect=4,x-systemd.automount,x-systemd.mount-timeout=60 0 0
+# <<< qwen3d8 shared model store <<<
+FSTAB
+  systemctl daemon-reload >/dev/null 2>&1 || true
+
+  if ! mountpoint -q "$MODEL_ROOT" \
+      && find "$MODEL_ROOT" -mindepth 1 -type f -print -quit | grep -q .; then
+    warn "Existing local files under $MODEL_ROOT will be hidden by the shared mount and continue using disk space"
+    note_action "Local files hidden beneath the model mount still use disk space. To reclaim it later, stop the model service, stop and unmount the model-root automount, remove only confirmed duplicate files, then restart the automount and model service."
+  fi
+
+  timeout 60 mount "$MODEL_ROOT" >/dev/null 2>&1 \
+    || die "could not mount the shared model store from $CLUSTER_SERVER_IP; start the controller model setup first"
+  local mount_source mount_type mount_options
+  read -r mount_source mount_type mount_options < <(
+    findmnt -T "$MODEL_ROOT" -n -o SOURCE,FSTYPE,OPTIONS
+  )
+  [[ "$mount_source" == "$CLUSTER_SERVER_IP:$MODEL_ROOT" ]] \
+    || die "$MODEL_ROOT is not mounted from the controller (source: $mount_source)"
+  [ "$mount_type" = "nfs4" ] \
+    || die "$MODEL_ROOT has unexpected filesystem type: $mount_type"
+  [[ ",$mount_options," == *,ro,* ]] \
+    || die "$MODEL_ROOT must be mounted read-only"
+  ok "$MODEL_ROOT mounted read-only from $CLUSTER_SERVER_IP"
+}
+
+configure_model_store
+
 check_free_space() {
   local path="$1"
   local required_bytes="$2"
@@ -908,34 +967,72 @@ check_free_space() {
   ok "$label disk has $((available / 1024 / 1024 / 1024)) GiB free"
 }
 
+verify_artifact() {
+  # sha256 of a 100 GiB file takes minutes; stamp verified artifacts so
+  # reruns only re-check the size until the file changes.
+  local file="$1"
+  local expected_bytes="$2"
+  local expected_sha="$3"
+  local label="$4"
+  local stamp="${file}.sha256.ok"
+  local actual_bytes
+
+  [ -f "$file" ] || die "$label is missing: $file"
+  actual_bytes="$(stat -c '%s' "$file")"
+  [ "$actual_bytes" -eq "$expected_bytes" ] \
+    || die "$label size is $actual_bytes bytes; expected $expected_bytes"
+
+  if [ -s "$stamp" ] \
+      && [ "$(cat "$stamp")" = "$expected_sha" ]; then
+    ok "$label already verified: $(basename "$file")"
+    return 0
+  fi
+
+  log "Computing $label checksum (large file, one time)"
+  printf '%s  %s\n' "$expected_sha" "$file" | sha256sum --status -c - \
+    || die "$label checksum does not match: $file"
+  if [ "$NODE_ROLE" = "server" ]; then
+    printf '%s\n' "$expected_sha" > "$stamp"
+  fi
+  ok "$label verified: $(basename "$file") ($((actual_bytes / 1073741824)) GiB)"
+}
+
 download_model() {
-  [ "$NODE_ROLE" = "server" ] || return 0
   [ "$DOWNLOAD_MODEL" = "1" ] || return 0
 
-  log "Downloading Qwen3.8-Flash-Next $MODEL_QUANT"
+  if [ "$NODE_ROLE" = "peer" ]; then
+    log "Using the controller's shared Signal model artifacts; no peer download is needed"
+    verify_artifact "$MODEL_FILE" "$MODEL_EXPECTED_BYTES" "$MODEL_SHA256" \
+      "$MODEL_QUANT model"
+    verify_artifact "$MMPROJ_FILE" "$MMPROJ_EXPECTED_BYTES" "$MMPROJ_SHA256" \
+      "vision projector"
+    verify_artifact "$MTP_FILE" "$MTP_EXPECTED_BYTES" "$MTP_SHA256" \
+      "MTP draft head"
+    return
+  fi
+
+  log "Downloading Signal-3.8-Flash-Next $MODEL_QUANT, projector, and MTP head"
 
   local reserve_bytes=$((25 * 1024 * 1024 * 1024))
-  local existing_bytes
-  local remaining_bytes
-  local required_bytes
-  local actual_bytes
-  local shard_count
+  local remaining_bytes=0
 
+  install -d -m 2775 -o "$LLAMA_USER" -g "$LLAMA_USER" "$MODEL_ROOT"
   install -d -m 2775 -o "$LLAMA_USER" -g "$LLAMA_USER" "$MODEL_DIR"
-  existing_bytes="$(find "$MODEL_DIR" -maxdepth 1 -type f -name '*.gguf' -printf '%s\n' 2>/dev/null \
-    | awk '{total += $1} END {print total + 0}')"
-  if [ "$existing_bytes" -ge "$MODEL_EXPECTED_BYTES" ]; then
-    remaining_bytes=0
-  else
-    remaining_bytes=$((MODEL_EXPECTED_BYTES - existing_bytes))
+  install -d -m 2775 -o "$LLAMA_USER" -g "$LLAMA_USER" "$MODEL_ROOT/mtp"
+
+  if [ ! -f "$MODEL_FILE" ]; then
+    remaining_bytes=$((MODEL_EXPECTED_BYTES))
   fi
   if [ ! -f "$MMPROJ_FILE" ] \
       || [ "$(stat -c '%s' "$MMPROJ_FILE")" -ne "$MMPROJ_EXPECTED_BYTES" ]; then
     remaining_bytes=$((remaining_bytes + MMPROJ_EXPECTED_BYTES))
   fi
-  required_bytes=$((remaining_bytes + reserve_bytes))
-  check_free_space "$MODEL_ROOT" "$required_bytes" "$QUANT model"
-  install -d -m 2775 -o "$LLAMA_USER" -g "$LLAMA_USER" "$MODEL_ROOT"
+  if [ ! -f "$MTP_FILE" ] \
+      || [ "$(stat -c '%s' "$MTP_FILE")" -ne "$MTP_EXPECTED_BYTES" ]; then
+    remaining_bytes=$((remaining_bytes + MTP_EXPECTED_BYTES))
+  fi
+  check_free_space "$MODEL_ROOT" "$((remaining_bytes + reserve_bytes))" \
+    "$QUANT model set"
 
   if [ ! -x "$HF_TOOLS_VENV/bin/hf" ]; then
     python3 -m venv "$HF_TOOLS_VENV"
@@ -952,32 +1049,26 @@ download_model() {
       --include "${MMPROJ_FILE##*/}" \
       --local-dir "$MODEL_ROOT"
 
-  shard_count="$(find "$MODEL_DIR" -maxdepth 1 -type f -name '*.gguf' | wc -l)"
-  actual_bytes="$(find "$MODEL_DIR" -maxdepth 1 -type f -name '*.gguf' -printf '%s\n' \
-    | awk '{total += $1} END {print total + 0}')"
-
-  [ "$shard_count" -eq "$MODEL_SHARD_COUNT" ] \
-    || die "expected $MODEL_SHARD_COUNT $QUANT shards, found $shard_count"
-  [ "$actual_bytes" -eq "$MODEL_EXPECTED_BYTES" ] \
-    || die "$QUANT artifact size is $actual_bytes bytes; expected $MODEL_EXPECTED_BYTES"
-  [ -f "$MODEL_FILE" ] || die "first $QUANT shard is missing: $MODEL_FILE"
+  sudo -u "$LLAMA_USER" -H env \
+    HF_HOME="$LLAMA_HOME/huggingface" \
+    HF_TOKEN="${HF_TOKEN:-}" \
+    "$HF_TOOLS_VENV/bin/hf" download "$MTP_REPO" \
+      --include "*.gguf" \
+      --local-dir "$MODEL_ROOT/mtp"
 
   chown -R "$LLAMA_USER:$LLAMA_USER" "$MODEL_ROOT"
-  ok "$QUANT model verified: $actual_bytes bytes across $MODEL_SHARD_COUNT shards"
-}
+  chmod 0755 "$MODEL_ROOT" "$MODEL_DIR" "$MODEL_ROOT/mtp"
+  chmod 0644 "$MODEL_FILE" "$MMPROJ_FILE" "$MTP_FILE"
 
-prepare_peer_cache() {
-  [ "$NODE_ROLE" = "peer" ] || return 0
-
-  if [ "$RPC_CACHE_ENABLED" = "1" ]; then
-    local required_bytes=$((RPC_CACHE_MIN_GIB * 1024 * 1024 * 1024))
-    check_free_space "$RPC_CACHE" "$required_bytes" "RPC tensor cache"
-  fi
-  install -d -m 2775 -o "$LLAMA_USER" -g "$LLAMA_USER" "$RPC_CACHE"
+  verify_artifact "$MODEL_FILE" "$MODEL_EXPECTED_BYTES" "$MODEL_SHA256" \
+    "$MODEL_QUANT model"
+  verify_artifact "$MMPROJ_FILE" "$MMPROJ_EXPECTED_BYTES" "$MMPROJ_SHA256" \
+    "vision projector"
+  verify_artifact "$MTP_FILE" "$MTP_EXPECTED_BYTES" "$MTP_SHA256" \
+    "MTP draft head"
 }
 
 download_model
-prepare_peer_cache
 
 # =============================================================================
 # 7. RUNTIME HELPERS AND STATUS
@@ -989,24 +1080,28 @@ install_runtime_helpers() {
 NODE_ROLE=$NODE_ROLE
 CLUSTER_LOCAL_IP=$CLUSTER_LOCAL_IP
 CLUSTER_PEER_IP=$CLUSTER_PEER_IP
-RPC_PORT=$RPC_PORT
 LLAMA_PORT=$LLAMA_PORT
-RPC_CACHE=$RPC_CACHE
-RPC_CACHE_ENABLED=$RPC_CACHE_ENABLED
+ROUTER_PEER_IP=$ROUTER_PEER_IP
 MODEL_REPO=$MODEL_REPO
 MODEL_REVISION=$MODEL_REVISION
 MODEL_FILE=$MODEL_FILE
 MODEL_EXPECTED_BYTES=$MODEL_EXPECTED_BYTES
+MODEL_SHA256=$MODEL_SHA256
 MMPROJ_FILE=$MMPROJ_FILE
 MMPROJ_EXPECTED_BYTES=$MMPROJ_EXPECTED_BYTES
 MMPROJ_MEMORY_ESTIMATE_GIB=$MMPROJ_MEMORY_ESTIMATE_GIB
+MTP_FILE=$MTP_FILE
+MTP_EXPECTED_BYTES=$MTP_EXPECTED_BYTES
+MTP_SHA256=$MTP_SHA256
+MTP_MEMORY_ESTIMATE_GIB=$MTP_MEMORY_ESTIMATE_GIB
+MTP_DRAFT_N_MAX=$MTP_DRAFT_N_MAX
 MODEL_ARTIFACT_GIB=$MODEL_ARTIFACT_GIB
 MODEL_QUANT=$MODEL_QUANT
 MODEL_ALIAS=$MODEL_ALIAS
-MODEL_MEMORY_ESTIMATE_GIB=$MODEL_MEMORY_ESTIMATE_GIB
-HOST_BUFFER_ESTIMATE_GIB=$HOST_BUFFER_ESTIMATE_GIB
+MODEL_RESIDENT_ESTIMATE_GIB=$MODEL_RESIDENT_ESTIMATE_GIB
 KV_MEMORY_ESTIMATE_GIB=$KV_MEMORY_ESTIMATE_GIB
-TENSOR_SPLIT=$TENSOR_SPLIT
+NODE_MEMORY_ESTIMATE_GIB=$NODE_MEMORY_ESTIMATE_GIB
+NODE_HEADROOM_GIB=$NODE_HEADROOM_GIB
 PARALLEL_SLOTS=$PARALLEL_SLOTS
 CONTEXT_K=$CONTEXT_K
 CONTEXT_PER_SLOT=$CONTEXT_PER_SLOT
@@ -1015,25 +1110,11 @@ CONTEXT_SCALING=$CONTEXT_SCALING
 YARN_ROPE_SCALE=$YARN_ROPE_SCALE
 YARN_MODEL_CONTEXT_OVERRIDE=$YARN_MODEL_CONTEXT_OVERRIDE
 KV_CACHE_TYPE=$KV_CACHE_TYPE
+SIGNAL_TEMPERATURE=$SIGNAL_TEMPERATURE
+SIGNAL_MIN_P=$SIGNAL_MIN_P
 MODEL_SIZE_SOURCE=$MODEL_SIZE_SOURCE
 ENV
   chmod 0644 "$CONFIG_ROOT/cluster.env"
-
-  cat > /usr/local/bin/qwen3d8-wait-rpc <<'WAITRPC'
-#!/usr/bin/env bash
-set -uo pipefail
-
-[ -r /etc/qwen3d8/cluster.env ] && . /etc/qwen3d8/cluster.env
-
-while true; do
-  if timeout 2 bash -c "</dev/tcp/${CLUSTER_PEER_IP}/${RPC_PORT}" >/dev/null 2>&1; then
-    exit 0
-  fi
-  echo "Waiting for Qwen3.8 RPC worker at ${CLUSTER_PEER_IP}:${RPC_PORT}" >&2
-  sleep 10
-done
-WAITRPC
-  chmod 0755 /usr/local/bin/qwen3d8-wait-rpc
 
   cat > /usr/local/bin/qwen3d8-status <<'STATUS'
 #!/usr/bin/env bash
@@ -1042,26 +1123,30 @@ set -uo pipefail
 [ -r /etc/qwen3d8/cluster.env ] && . /etc/qwen3d8/cluster.env
 
 echo "role: ${NODE_ROLE:-unknown}"
-echo "quant: ${MODEL_QUANT:-unknown}"
-echo "model revision: ${MODEL_REVISION:-unknown}"
-echo "balance: ${TENSOR_SPLIT:-unknown}"
+echo "model: ${MODEL_QUANT:-unknown} (Signal ${MODEL_REPO:-?} @ ${MODEL_REVISION:-?})"
+echo "slots: ${PARALLEL_SLOTS:-?} per node"
 echo "KV cache: ${KV_CACHE_TYPE:-unknown}"
 echo "context: ${CONTEXT_K:-?} Ki per slot (${CONTEXT_PER_SLOT:-?} tokens; ${CONTEXT_SCALING:-native})"
 if [ "${CONTEXT_SCALING:-native}" = "yarn" ]; then
   echo "YaRN: ${YARN_ROPE_SCALE:-?}x from ${NATIVE_CONTEXT_PER_SLOT:-262144} tokens"
 fi
+echo "MTP draft head: ${MTP_FILE:-unknown} (n max ${MTP_DRAFT_N_MAX:-?})"
+echo "estimated node use: ${NODE_MEMORY_ESTIMATE_GIB:-?} GiB; ComfyUI space ${NODE_HEADROOM_GIB:-?} GiB"
 echo "local/peer: ${CLUSTER_LOCAL_IP:-?} / ${CLUSTER_PEER_IP:-?}"
 echo
 
-if [ "${NODE_ROLE:-}" = "peer" ]; then
-  systemctl status qwen3d8-rpc.service --no-pager -n 8 || true
-  ss -ltnp 2>/dev/null | grep ":${RPC_PORT:-50053}" || true
-else
-  systemctl status qwen3d8-server.service --no-pager -n 8 || true
+systemctl status qwen3d8-server.service --no-pager -n 8 || true
+echo "-- local llama-server --"
+curl -fsS --max-time 5 "http://127.0.0.1:${LLAMA_PORT:-8081}/health" || true
+echo
+echo "-- peer llama-server (${ROUTER_PEER_IP:-?}) --"
+curl -fsS --max-time 5 "http://${ROUTER_PEER_IP:-127.0.0.1}:${LLAMA_PORT:-8081}/health" || true
+echo
+if [ "${NODE_ROLE:-}" != "peer" ]; then
   systemctl status nginx.service --no-pager -n 5 || true
   docker ps --filter name=open-webui 2>/dev/null || true
-  echo
-  curl -fsS --max-time 5 "http://127.0.0.1:${LLAMA_PORT:-8081}/v1/models" || true
+  echo "-- router /v1/models --"
+  curl -fsS --max-time 5 "http://127.0.0.1:${NGINX_PORT:-80}/v1/models" || true
   echo
 fi
 STATUS
@@ -1071,98 +1156,33 @@ chmod 0755 /usr/local/bin/qwen3d8-status
 install_runtime_helpers
 
 # =============================================================================
-# 8. RPC WORKER SERVICE
+# 8. LOCAL INFERENCE SERVICE (EVERY NODE)
 # =============================================================================
-install_peer_service() {
-  [ "$NODE_ROLE" = "peer" ] || return 0
+install_inference_service() {
+  log "Installing the local Signal $QUANT llama-server service"
 
-  log "Installing the Qwen3.8 RPC worker service"
-
-  local rpc_cache_environment=""
-  local rpc_cache_argument=""
-  if [ "$RPC_CACHE_ENABLED" = "1" ]; then
-    rpc_cache_environment="Environment=LLAMA_CACHE=$RPC_CACHE"
-    rpc_cache_argument="-c"
-  fi
-
-  cat > /etc/systemd/system/qwen3d8-rpc.service <<UNIT
-[Unit]
-Description=Qwen3.8 llama.cpp RPC worker
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=$LLAMA_USER
-Group=$LLAMA_USER
-SupplementaryGroups=render video
-Environment=HOME=$LLAMA_HOME
-$rpc_cache_environment
-Environment=GGML_RPC_NO_RDMA=1
-UnsetEnvironment=GGML_CUDA_ENABLE_UNIFIED_MEMORY
-ExecStart=/usr/bin/env -u GGML_CUDA_ENABLE_UNIFIED_MEMORY \
-  /usr/local/bin/ggml-rpc-server \
-  --host $CLUSTER_LOCAL_IP \
-  --port $RPC_PORT \
-  --device ROCm0 $rpc_cache_argument
-Restart=always
-RestartSec=10
-LimitMEMLOCK=infinity
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-
-  systemctl daemon-reload
-  ensure_boot_unit qwen3d8-rpc.service
-  if [ "$REBOOT_REQUIRED" = "1" ]; then
-    warn "qwen3d8-rpc.service is enabled and will start after reboot"
-  else
-    systemctl restart qwen3d8-rpc.service
-    systemctl is-active --quiet qwen3d8-rpc.service \
-      || die "qwen3d8-rpc.service did not start"
-    ok "RPC worker listening on $CLUSTER_LOCAL_IP:$RPC_PORT"
-  fi
-
-  systemctl disable --now qwen3d8-server.service >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/qwen3d8-server.service
-  systemctl daemon-reload >/dev/null 2>&1 || true
-}
-
-# =============================================================================
-# 9. CONTROLLER SERVICE
-# =============================================================================
-install_server_service() {
-  [ "$NODE_ROLE" = "server" ] || return 0
-
-  log "Installing the Qwen3.8 $QUANT controller service"
-
+  [ -f "$MODEL_FILE" ] || die "model is missing: $MODEL_FILE; rerun without --skip-model"
   [ -f "$MMPROJ_FILE" ] || die "vision projector is missing: $MMPROJ_FILE; rerun without --skip-model"
-  [ "$(stat -c '%s' "$MMPROJ_FILE")" -eq "$MMPROJ_EXPECTED_BYTES" ] \
-    || die "vision projector has an unexpected size: $MMPROJ_FILE"
-  printf '%s  %s\n' "$MMPROJ_SHA256" "$MMPROJ_FILE" | sha256sum --status -c - \
-    || die "vision projector checksum does not match the pinned model revision: $MMPROJ_FILE"
+  [ -f "$MTP_FILE" ] || die "MTP draft head is missing: $MTP_FILE; rerun without --skip-model"
+  sudo -u "$LLAMA_USER" test -r "$MODEL_FILE" \
+    || die "model is not readable by $LLAMA_USER: $MODEL_FILE"
   sudo -u "$LLAMA_USER" test -r "$MMPROJ_FILE" \
     || die "vision projector is not readable by $LLAMA_USER: $MMPROJ_FILE"
+  sudo -u "$LLAMA_USER" test -r "$MTP_FILE" \
+    || die "MTP draft head is not readable by $LLAMA_USER: $MTP_FILE"
 
-  if [ "$CONTEXT_SCALING" = "yarn" ]; then
-    local llama_help
-    llama_help="$(
-      /usr/local/bin/llama-server --help 2>&1
-    )" || die "could not read llama-server help for YaRN validation"
-    local option
-    for option in --override-kv --rope-scaling --rope-scale --yarn-orig-ctx; do
-      grep -F -- "$option " <<<"$llama_help" >/dev/null \
-        || die "installed llama-server lacks required YaRN option: $option"
-    done
+  if [ "$REBOOT_REQUIRED" = "1" ]; then
+    # A stale server holding the GTT window makes the new TTM limit
+    # meaningless and would OOM the next start.
+    systemctl disable --now qwen3d8-server.service >/dev/null 2>&1 || true
   fi
 
   cat > /etc/systemd/system/qwen3d8-server.service <<UNIT
 [Unit]
-Description=Qwen3.8-Flash-Next $QUANT distributed llama-server
+Description=Signal-3.8-Flash-Next $QUANT llama-server (node-local, MTP)
 After=network-online.target
 Wants=network-online.target
+RequiresMountsFor=$MODEL_ROOT
 StartLimitIntervalSec=600
 StartLimitBurst=2
 
@@ -1172,37 +1192,39 @@ User=$LLAMA_USER
 Group=$LLAMA_USER
 SupplementaryGroups=render video
 Environment=HOME=$LLAMA_HOME
-Environment=GGML_RPC_NO_RDMA=1
 Environment=MALLOC_ARENA_MAX=2
 UnsetEnvironment=GGML_CUDA_ENABLE_UNIFIED_MEMORY
 WorkingDirectory=$MODEL_ROOT
-ExecStartPre=/usr/local/bin/qwen3d8-wait-rpc
-ExecStart=/usr/bin/env -u GGML_CUDA_ENABLE_UNIFIED_MEMORY \
-  /usr/local/bin/llama-server \
-  --model $MODEL_FILE \
-  --alias $MODEL_ALIAS \
-  --rpc $CLUSTER_PEER_IP:$RPC_PORT \
-  --device ROCm0,RPC0 \
-  --split-mode layer \
-  --tensor-split $TENSOR_SPLIT \
-  --gpu-layers all \
-  --fit off \
-  --parallel $PARALLEL_SLOTS \
-  --kv-unified \
-  --kv-unified-per-slot $CONTEXT_PER_SLOT $YARN_SERVER_ARGS \
-  --cache-type-k $KV_CACHE_TYPE \
-  --cache-type-v $KV_CACHE_TYPE \
-  --load-mode mmap \
-  --lazy-mode on \
-  --cache-ram 0 \
-  --batch-size 1024 \
-  --ubatch-size 128 \
-  --flash-attn on \
-  --mmproj $MMPROJ_FILE \
-  --mmproj-device ROCm0 \
-  --jinja \
-  --reasoning on \
-  --host 0.0.0.0 \
+ExecStart=/usr/bin/env -u GGML_CUDA_ENABLE_UNIFIED_MEMORY \\
+  /usr/local/bin/llama-server \\
+  --model $MODEL_FILE \\
+  --alias $MODEL_ALIAS \\
+  --device ROCm0 \\
+  --gpu-layers all \\
+  --fit off \\
+  --parallel $PARALLEL_SLOTS \\
+  --ctx-size $CONTEXT_PER_SLOT $YARN_SERVER_ARGS \\
+  --cache-type-k $KV_CACHE_TYPE \\
+  --cache-type-v $KV_CACHE_TYPE \\
+  --load-mode mmap \\
+  --lazy-mode on \\
+  --cache-ram 0 \\
+  --batch-size 1024 \\
+  --ubatch-size 128 \\
+  --flash-attn on \\
+  --mmproj $MMPROJ_FILE \\
+  --mmproj-device ROCm0 \\
+  --spec-type draft-mtp \\
+  --model-draft $MTP_FILE \\
+  --spec-draft-n-max $MTP_DRAFT_N_MAX \\
+  --no-spec-draft-backend-sampling \\
+  --temp $SIGNAL_TEMPERATURE \\
+  --top-p $SIGNAL_TOP_P \\
+  --top-k $SIGNAL_TOP_K \\
+  --min-p $SIGNAL_MIN_P \\
+  --jinja \\
+  --reasoning on \\
+  --host 0.0.0.0 \\
   --port $LLAMA_PORT
 Restart=on-failure
 RestartSec=30
@@ -1216,20 +1238,21 @@ WantedBy=multi-user.target
 UNIT
 
   systemctl daemon-reload
-  ensure_boot_unit qwen3d8-server.service
+  # Retire the RPC-era units and helper from earlier cluster versions.
   systemctl disable --now qwen3d8-rpc.service >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/qwen3d8-rpc.service
+  rm -f /usr/local/bin/qwen3d8-wait-rpc
   systemctl daemon-reload >/dev/null 2>&1 || true
 
+  ensure_boot_unit qwen3d8-server.service
   if [ "$REBOOT_REQUIRED" = "1" ]; then
-    warn "controller service is enabled and will start after reboot"
+    warn "local llama-server is enabled and will start after reboot"
   else
-    ok "controller service enabled; startup is deferred until firewall setup completes"
+    ok "local llama-server enabled; startup is deferred until firewall setup completes"
   fi
 }
 
-install_peer_service
-install_server_service
+install_inference_service
 
 # =============================================================================
 # 10. OPEN WEBUI AND NGINX
@@ -1264,7 +1287,7 @@ install_open_webui() {
     -e "WEBUI_SECRET_KEY=$webui_secret" \
     -e "ENABLE_OLLAMA_API=False" \
     -e "ENABLE_OPENAI_API=True" \
-    -e "OPENAI_API_BASE_URLS=http://host.docker.internal:${LLAMA_PORT}/v1" \
+    -e "OPENAI_API_BASE_URLS=http://host.docker.internal:${NGINX_PORT}/v1" \
     -e "OPENAI_API_KEYS=EMPTY" \
     -e "DEFAULT_MODELS=$MODEL_ALIAS" \
     "$OPENWEBUI_IMAGE"
@@ -1274,7 +1297,32 @@ install_open_webui() {
     > "$CONFIG_ROOT/openwebui-image.digest" 2>/dev/null || true
   ok "Open WebUI container started with restart=always"
 
-  cat > /etc/nginx/sites-available/qwen3d8 <<NGINX
+  # Session-aware router: both node llama-servers appear as one OpenAI
+  # endpoint. Each client session is placed on a node that is not already
+  # serving a request and stays there while it is active, keyed by
+  # X-Session-Id when the client sends one and by its TCP connection
+  # otherwise, so concurrent sessions from one workstation land on
+  # different nodes. A stopped session that resumes later is placed on an
+  # available node instead of assuming its previous node is free. When the
+  # Lua module is unavailable the router falls back to a static
+  # consistent hash on client address.
+  local router_lua=0
+  dpkg -s libnginx-mod-http-lua >/dev/null 2>&1 \
+    || apt-get install -y libnginx-mod-http-lua >/dev/null 2>&1 || true
+  dpkg -s libnginx-mod-http-lua >/dev/null 2>&1 && router_lua=1
+
+  if [ "$router_lua" = "1" ]; then
+    cat > /etc/nginx/sites-available/qwen3d8 <<NGINX
+lua_shared_dict qwen3d8_affinity 128k;
+
+upstream qwen3d8_node_local {
+    server 127.0.0.1:$LLAMA_PORT max_fails=3 fail_timeout=15s;
+}
+
+upstream qwen3d8_node_peer {
+    server $ROUTER_PEER_IP:$LLAMA_PORT max_fails=3 fail_timeout=15s;
+}
+
 server {
     listen $NGINX_PORT default_server;
     listen [::]:$NGINX_PORT default_server;
@@ -1282,12 +1330,96 @@ server {
 
     client_max_body_size 100m;
 
+    set \$qwen3d8_upstream qwen3d8_node_local;
+
     location /v1/ {
-        proxy_pass http://127.0.0.1:$LLAMA_PORT/v1/;
+        access_by_lua_block {
+            local shm = ngx.shared.qwen3d8_affinity
+            local SESSION_TTL = 600
+            local ADDR_TTL = 3600
+            local INFLIGHT_TTL = 1800
+            local NODES = {
+                { name = "local", upstream = "qwen3d8_node_local",
+                  host = "127.0.0.1", port = $LLAMA_PORT },
+                { name = "peer", upstream = "qwen3d8_node_peer",
+                  host = "$ROUTER_PEER_IP", port = $LLAMA_PORT },
+            }
+
+            local function inflight(name)
+                return shm:get("inflight:" .. name) or 0
+            end
+
+            local function alive(node)
+                local sock = ngx.socket.tcp()
+                sock:settimeouts(200, 200, 200)
+                local ok = sock:connect(node.host, node.port)
+                if ok then sock:close() end
+                return ok and true or false
+            end
+
+            local candidates = {}
+            for _, node in ipairs(NODES) do
+                if alive(node) then candidates[#candidates + 1] = node end
+            end
+            if #candidates == 0 then candidates = NODES end
+
+            local sid = ngx.var.http_x_session_id
+            local key
+            if sid and sid ~= "" then
+                key = "sid:" .. sid
+            else
+                key = "conn:" .. ngx.var.remote_addr .. ":" .. ngx.var.remote_port
+            end
+
+            local home = shm:get("addr:" .. ngx.var.remote_addr)
+            local chosen
+            local sticky = shm:get(key)
+            for _, node in ipairs(candidates) do
+                if node.name == sticky then chosen = node break end
+            end
+            if not chosen then
+                for _, node in ipairs(candidates) do
+                    if node.name == home and inflight(node.name) == 0 then
+                        chosen = node break
+                    end
+                end
+            end
+            if not chosen then
+                chosen = candidates[1]
+                for _, node in ipairs(candidates) do
+                    local load = inflight(node.name)
+                    local best = inflight(chosen.name)
+                    local tie_off_home = load == best and chosen.name == home
+                        and node.name ~= home and load > 0
+                    if load < best or tie_off_home then
+                        chosen = node
+                    end
+                end
+            end
+
+            shm:set(key, chosen.name, SESSION_TTL)
+            shm:set("addr:" .. ngx.var.remote_addr, chosen.name, ADDR_TTL)
+            shm:incr("inflight:" .. chosen.name, 1, 0, INFLIGHT_TTL)
+            ngx.ctx.qwen3d8_node = chosen.name
+            ngx.var.qwen3d8_upstream = chosen.upstream
+        }
+
+        log_by_lua_block {
+            local node = ngx.ctx.qwen3d8_node
+            if node then
+                local left = ngx.shared.qwen3d8_affinity:incr("inflight:" .. node, -1)
+                if left and left < 0 then
+                    ngx.shared.qwen3d8_affinity:set("inflight:" .. node, 0)
+                end
+            end
+        }
+
+        proxy_pass http://\$qwen3d8_upstream\$uri\$is_args\$args;
         proxy_http_version 1.1;
         proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
+        proxy_next_upstream error timeout http_502 http_503 http_504;
     }
 
     location / {
@@ -1304,9 +1436,60 @@ server {
     }
 }
 NGINX
+    rm -f /etc/nginx/sites-enabled/default
+    ln -sfn /etc/nginx/sites-available/qwen3d8 /etc/nginx/sites-enabled/qwen3d8
+    if ! nginx -t >/dev/null 2>&1; then
+      warn "Nginx Lua session router failed validation; falling back to consistent-hash routing"
+      router_lua=0
+    fi
+  fi
 
-  rm -f /etc/nginx/sites-enabled/default
-  ln -sfn /etc/nginx/sites-available/qwen3d8 /etc/nginx/sites-enabled/qwen3d8
+  if [ "$router_lua" != "1" ]; then
+    cat > /etc/nginx/sites-available/qwen3d8 <<NGINX
+map \$http_x_session_id\$remote_addr \$qwen3d8_route_key {
+    default \$http_x_session_id\$remote_addr;
+}
+
+upstream qwen3d8_nodes {
+    hash \$qwen3d8_route_key consistent;
+    server 127.0.0.1:$LLAMA_PORT max_fails=3 fail_timeout=15s;
+    server $ROUTER_PEER_IP:$LLAMA_PORT max_fails=3 fail_timeout=15s;
+}
+
+server {
+    listen $NGINX_PORT default_server;
+    listen [::]:$NGINX_PORT default_server;
+    server_name _;
+
+    client_max_body_size 100m;
+
+    location /v1/ {
+        proxy_pass http://qwen3d8_nodes/v1/;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_next_upstream error timeout http_502 http_503 http_504;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:$WEBUI_HOST_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+NGINX
+    rm -f /etc/nginx/sites-enabled/default
+    ln -sfn /etc/nginx/sites-available/qwen3d8 /etc/nginx/sites-enabled/qwen3d8
+  fi
+
   nginx -t
   ensure_boot_unit nginx.service
   systemctl restart nginx.service
@@ -1332,16 +1515,22 @@ configure_runtime_firewall() {
 
   ufw allow OpenSSH >/dev/null 2>&1 || ufw allow 22/tcp >/dev/null 2>&1 || true
 
+  # Legacy RPC rule from pre-Signal installs.
+  ufw --force delete in on "$CLUSTER_IFACE" from "$CLUSTER_PEER_IP" \
+    to "$CLUSTER_LOCAL_IP" port 50053 proto tcp >/dev/null 2>&1 || true
+
   if [ "$NODE_ROLE" = "peer" ]; then
+    # Accept model traffic from the controller router over the private link.
     ufw allow in on "$CLUSTER_IFACE" from "$CLUSTER_PEER_IP" \
-      to "$CLUSTER_LOCAL_IP" port "$RPC_PORT" proto tcp >/dev/null
+      to "$CLUSTER_LOCAL_IP" port "$LLAMA_PORT" proto tcp >/dev/null
   else
     local net
     if [ "$INSTALL_WEBUI" = "1" ]; then
       for net in $LAN_NETS; do
         ufw allow from "$net" to any port "$NGINX_PORT" proto tcp >/dev/null
       done
-      ufw allow in on docker0 to any port "$LLAMA_PORT" proto tcp >/dev/null
+      # Open WebUI reaches the shared /v1 endpoint through Nginx.
+      ufw allow in on docker0 to any port "$NGINX_PORT" proto tcp >/dev/null
     else
       for net in $LAN_NETS; do
         ufw allow from "$net" to any port "$LLAMA_PORT" proto tcp >/dev/null
@@ -1364,54 +1553,38 @@ configure_runtime_firewall() {
 
 configure_runtime_firewall
 
-if [ "$NODE_ROLE" = "server" ] && [ "$REBOOT_REQUIRED" != "1" ]; then
+if [ "$REBOOT_REQUIRED" != "1" ]; then
   # Always restart, not just start: a rerun can follow a fresh llama-server
   # build (patches, a bumped LLAMA_CPP_COMMIT, or changed flags), and an
   # already-running service must reload to actually use the new binary.
   systemctl restart --no-block qwen3d8-server.service >/dev/null 2>&1 || true
-  ok "controller service (re)started; it waits for RPC at $CLUSTER_PEER_IP:$RPC_PORT"
+  ok "local llama-server (re)started; it serves $MODEL_ALIAS on port $LLAMA_PORT"
 fi
 
 echo
-echo "${GRN}${BOLD}Qwen3.8 $QUANT installation complete on $(hostname -s)${RST}"
+echo "${GRN}${BOLD}Signal $QUANT installation complete on $(hostname -s)${RST}"
 echo "  role:          $NODE_ROLE"
-echo "  quant:         $MODEL_QUANT"
+echo "  model:         Signal-3.8-Flash-Next $MODEL_QUANT"
 echo "  revision:      $MODEL_REVISION"
-echo "  slots:         $PARALLEL_SLOTS"
-echo "  balance:       $TENSOR_SPLIT (controller,peer)"
+echo "  slots:         $PARALLEL_SLOTS local slot"
 echo "  KV cache:      $KV_CACHE_TYPE"
 echo "  context:       ${CONTEXT_K} Ki per slot ($CONTEXT_PER_SLOT tokens; $CONTEXT_SCALING)"
 if [ "$CONTEXT_SCALING" = "yarn" ]; then
   echo "  YaRN scale:    ${YARN_ROPE_SCALE}x from $NATIVE_CONTEXT_PER_SLOT tokens"
 fi
+echo "  MTP:           $MTP_FILE (n max $MTP_DRAFT_N_MAX)"
+echo "  model file:    $MODEL_FILE"
 echo "  ROCm target:   $ROCM_VERSION / $ROCM_GFX"
 echo "  llama.cpp:     $LLAMA_CPP_TAG ($LLAMA_CPP_COMMIT)"
-echo "  USB4:          $CLUSTER_LOCAL_IP -> $CLUSTER_PEER_IP"
+echo "  USB4:          $CLUSTER_LOCAL_IP <-> $CLUSTER_PEER_IP (router, NFS, telemetry)"
+echo "  node API:      http://127.0.0.1:$LLAMA_PORT/v1"
+echo "  est. ComfyUI:  $NODE_HEADROOM_GIB GiB free of the $GTT_GIB GiB GTT window"
 if [ "$NODE_ROLE" = "server" ]; then
-  echo "  model:         $MODEL_FILE"
-  echo "  projector:     $MMPROJ_FILE"
-  echo "  API:           http://127.0.0.1:$LLAMA_PORT/v1"
-  [ "$INSTALL_WEBUI" = "1" ] && echo "  LAN UI/API:    http://$(hostname -s):$NGINX_PORT"
-  echo "  status:        sudo qwen3d8-status"
-else
-  echo "  RPC worker:    $CLUSTER_LOCAL_IP:$RPC_PORT"
-  if [ "$RPC_CACHE_ENABLED" = "1" ]; then
-    echo "  RPC cache:     $RPC_CACHE (enabled)"
-  else
-    echo "  RPC cache:     disabled"
-  fi
-  echo "  status:        sudo qwen3d8-status"
+  [ "$INSTALL_WEBUI" = "1" ] \
+    && echo "  LAN UI/API:    http://$(hostname -s):$NGINX_PORT (routes both nodes)" \
+    || echo "  LAN API:       http://$(hostname -s):$LLAMA_PORT/v1 (this node only)"
 fi
-
-if [ "$QUANT" != "Q4" ]; then
-  echo
-  echo "${YLW}${BOLD}Known large-quant tracker report${RST}"
-  echo "  A non-maintainer user reported Q5/Q6 controller OOM on this exact two-node"
-  echo "  gfx1151 RPC topology, attributing it to an approximately 52 GiB Gated"
-  echo "  DeltaNet host buffer that remains on the controller."
-  echo "  This is not a maintainer-confirmed llama.cpp limitation."
-  echo "  Source: $LARGE_QUANT_BLOCKER_SOURCE"
-fi
+echo "  status:        sudo qwen3d8-status"
 
 if [ "$REBOOT_REQUIRED" = "1" ]; then
   echo

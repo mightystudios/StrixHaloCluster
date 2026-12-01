@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import subprocess
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from dashboard import (
@@ -15,14 +17,183 @@ from dashboard import (
 )
 
 
+class ModelLoadProgressTests(unittest.TestCase):
+    def test_reads_device_counter_from_proc_diskstats(self) -> None:
+        device = SimpleNamespace(st_dev=259 * 256 + 2)
+        with (
+            patch.object(cluster_monitor.os, "stat", return_value=device),
+            patch.object(cluster_monitor.os, "major", return_value=259, create=True),
+            patch.object(cluster_monitor.os, "minor", return_value=2, create=True),
+            patch.object(
+                cluster_monitor.Path,
+                "read_text",
+                return_value="100 0 50000 0 20 0 2000 0 0 0 0 0 0 0 0 0 0",
+            ),
+            patch.object(
+                cluster_monitor.Path,
+                "resolve",
+                return_value=Path("/sys/block/nvme0n1"),
+            ),
+            patch.object(
+                cluster_monitor,
+                "_disk_read_progress",
+                return_value={
+                    "device": "259:2",
+                    "sectors_read": 50000,
+                    "sectors_per_second": 100.0,
+                    "sample_age_seconds": 60.0,
+                },
+            ) as sample,
+        ):
+            progress = cluster_monitor._model_volume_read_progress(
+                "/srv/models/model.gguf"
+            )
+
+        self.assertEqual(progress["device"], "nvme0n1")
+        self.assertEqual(progress["sectors_read_per_minute"], 6000.0)
+        self.assertEqual(progress["mib_per_minute"], 2.9)
+        sample.assert_called_once_with("259:2", 50000)
+
+    def test_unreadable_model_volume_has_no_rate(self) -> None:
+        with patch.object(
+            cluster_monitor.os,
+            "stat",
+            side_effect=PermissionError("model path is not readable"),
+        ):
+            self.assertIsNone(
+                cluster_monitor._model_volume_read_progress("/srv/models/model.gguf")
+            )
+
+    def test_disk_read_rate_uses_512_byte_sectors_and_waits_for_sample_interval(self) -> None:
+        cluster_monitor.DISK_PROGRESS_SAMPLE.clear()
+        with patch.object(
+            cluster_monitor.time,
+            "monotonic",
+            side_effect=[100.0, 120.0, 140.0, 170.0, 180.0],
+        ):
+            first = cluster_monitor._disk_read_progress("259:2", 1000)
+            early = cluster_monitor._disk_read_progress("259:2", 9000)
+            sampled = cluster_monitor._disk_read_progress("259:2", 12000)
+            measured = cluster_monitor._disk_read_progress("259:2", 21000)
+            cached = cluster_monitor._disk_read_progress("259:2", 25000)
+
+        self.assertIsNone(first["sectors_per_second"])
+        self.assertIsNone(early["sectors_per_second"])
+        self.assertEqual(sampled["sectors_per_second"], 275.0)
+        self.assertEqual(measured["sectors_per_second"], 300.0)
+        self.assertEqual(cached["sectors_per_second"], 300.0)
+        self.assertEqual(cached["rate_sample_interval_seconds"], 30.0)
+
+    def test_loading_health_reports_disk_rate_without_completion_percent(self) -> None:
+        with (
+            patch.object(
+                cluster_monitor,
+                "http_json",
+                return_value=(
+                    503,
+                    {"error": {"message": "Loading model"}},
+                ),
+            ),
+            patch.object(
+                cluster_monitor,
+                "_model_volume_read_progress",
+                return_value={
+                    "device": "nvme0n1",
+                    "sectors_read_per_minute": 120000.0,
+                    "mib_per_minute": 58.6,
+                },
+            ) as progress,
+        ):
+            inference = cluster_monitor.collect_llama(
+                {
+                    "llama_url": "http://127.0.0.1:8081",
+                    "model_file": "/srv/models/model.gguf",
+                }
+            )
+
+        self.assertFalse(inference["ready"])
+        self.assertEqual(inference["state"], "loading")
+        self.assertEqual(inference["load_progress"]["device"], "nvme0n1")
+        self.assertNotIn("progress_percent", inference)
+        progress.assert_called_once_with("/srv/models/model.gguf")
+
+    def test_unavailable_health_is_not_labeled_as_model_loading(self) -> None:
+        with patch.object(
+            cluster_monitor,
+            "http_json",
+            return_value=(503, {"error": {"message": "Server overloaded"}}),
+        ):
+            inference = cluster_monitor.collect_llama(
+                {"llama_url": "http://127.0.0.1:8081", "model_file": ""}
+            )
+
+        self.assertEqual(inference["state"], "unavailable")
+        self.assertNotIn("load_progress", inference)
+
+    def test_status_shows_model_loading_and_sampled_disk_rate(self) -> None:
+        rendered = cluster_dashboard.render_status(
+            {
+                "status": "degraded",
+                "nodes": [
+                    {
+                        "hostname": "mighty-ai2",
+                        "role": "peer",
+                        "status": "degraded",
+                        "memory": {},
+                        "gpu_memory": {},
+                        "users": {},
+                        "services": {},
+                        "model_load_progress": {
+                            "sectors_read_per_minute": 120000.0,
+                        },
+                    }
+                ],
+                "errors": ["mighty-ai2: llama-server is loading the model"],
+            }
+        )
+
+        self.assertIn("mighty-ai2; model loading, disk reads 120,000 sectors/min", rendered)
+        self.assertIn("mighty-ai2: llama-server is loading the model", rendered)
+
+    def test_detailed_telemetry_explains_disk_rate_is_not_model_progress(self) -> None:
+        rendered = cluster_dashboard.render_detailed_telemetry(
+            {
+                "cluster": {
+                    "status": "degraded",
+                    "nodes": [
+                        {
+                            "hostname": "mighty-ai2",
+                            "role": "peer",
+                            "status": "degraded",
+                            "inference": {
+                                "ready": False,
+                                "state": "loading",
+                                "health": {"status_code": 503},
+                                "load_progress": {
+                                    "sectors_read_per_minute": 120000.0,
+                                    "mib_per_minute": 58.6,
+                                },
+                            },
+                        }
+                    ],
+                }
+            }
+        )
+
+        self.assertIn("State: loading", rendered)
+        self.assertIn("120,000 sectors/min", rendered)
+        self.assertIn("58.6 MiB/min", rendered)
+        self.assertIn("not model-specific progress or ETA", rendered)
+
+
 class ClusterNetworkTests(unittest.TestCase):
-    def test_controller_uses_established_rpc_connection(self) -> None:
+    def test_local_llama_listener_is_reported_up(self) -> None:
         completed = subprocess.CompletedProcess(
             args=["ss"],
             returncode=0,
             stdout=(
-                "ESTAB 0 0 10.200.0.1:47612 10.200.0.2:50053\n"
-                "ESTAB 0 0 10.200.0.1:40184 10.200.0.2:8765\n"
+                "LISTEN 0 4096 10.200.0.1:8081 0.0.0.0:*\n"
+                "LISTEN 0 4096 10.200.0.1:8765 0.0.0.0:*\n"
             ),
             stderr="",
         )
@@ -34,22 +205,20 @@ class ClusterNetworkTests(unittest.TestCase):
                     "cluster_iface": "",
                     "local_ip": "10.200.0.1",
                     "peer_ip": "10.200.0.2",
-                    "rpc_port": 50053,
+                    "llama_port": 8081,
                 },
                 role="server",
             )
 
-        self.assertTrue(network["rpc_reachable"])
-        self.assertNotIn("rpc_error", network)
-        self.assertEqual(
-            run.call_args.args[0], ["ss", "-Htn", "state", "established"]
-        )
+        self.assertTrue(network["llama_listener"])
+        self.assertNotIn("llama_listener_error", network)
+        self.assertEqual(run.call_args.args[0], ["ss", "-ltn"])
 
-    def test_controller_reports_missing_established_rpc_connection(self) -> None:
+    def test_missing_local_llama_listener_is_reported(self) -> None:
         completed = subprocess.CompletedProcess(
             args=["ss"],
             returncode=0,
-            stdout="ESTAB 0 0 10.200.0.1:40184 10.200.0.2:8765\n",
+            stdout="LISTEN 0 4096 127.0.0.1:3000 0.0.0.0:*\n",
             stderr="",
         )
         with patch.object(
@@ -58,51 +227,76 @@ class ClusterNetworkTests(unittest.TestCase):
             network = cluster_monitor.collect_network(
                 {
                     "cluster_iface": "",
-                    "local_ip": "10.200.0.1",
-                    "peer_ip": "10.200.0.2",
-                    "rpc_port": 50053,
+                    "local_ip": "10.200.0.2",
+                    "peer_ip": "10.200.0.1",
+                    "llama_port": 8081,
                 },
-                role="server",
+                role="peer",
             )
 
-        self.assertFalse(network["rpc_reachable"])
+        self.assertFalse(network["llama_listener"])
         self.assertEqual(
-            network["rpc_error"],
-            "no established TCP connection from 10.200.0.1 to 10.200.0.2:50053",
+            network["llama_listener_error"],
+            "no local listener on 10.200.0.2:8081",
         )
+
+
+SIGNAL_ENVIRONMENT = "\n".join(
+    (
+        "MODEL_QUANT=AP-Q5_K_M",
+        "MODEL_REVISION=main",
+        "MMPROJ_FILE=/srv/models/mmproj-F16.gguf",
+        "MTP_FILE=/srv/models/mtp/Qwen3.8-Flash-Next-MTP-Q8_0.gguf",
+        "KV_CACHE_TYPE=q8_0",
+        "PARALLEL_SLOTS=3",
+        "CONTEXT_PER_SLOT=196608",
+    )
+)
+
+SIGNAL_UNIT = "\n".join(
+    (
+        "[Service]",
+        "ExecStart=/usr/local/bin/llama-server \\",
+        "  --parallel 3 \\",
+        "  --ctx-size 196608 \\",
+        "  --cache-type-k q8_0 \\",
+        "  --cache-type-v q8_0 \\",
+        "  --mmproj /srv/models/mmproj-F16.gguf \\",
+        "  --spec-type draft-mtp \\",
+        "  --model-draft /srv/models/mtp/Qwen3.8-Flash-Next-MTP-Q8_0.gguf \\",
+        "  --no-spec-draft-backend-sampling \\",
+        "  --temp 0.6",
+    )
+)
 
 
 class PeerConfigurationTests(unittest.TestCase):
-    def test_peer_configuration_checks_its_local_rpc_listener(self) -> None:
-        environment = "\n".join(
-            (
-                "NODE_ROLE=peer",
-                "MODEL_QUANT=UD-Q4_K_XL",
-                "MODEL_REVISION=f5d175de2cf7f720d45d6064019a81fcf056e986",
-                "TENSOR_SPLIT=20,80",
-                "KV_CACHE_TYPE=q8_0",
-                "PARALLEL_SLOTS=3",
-                "CONTEXT_PER_SLOT=196608",
-            )
-        )
+    def test_peer_configuration_checks_its_local_llama_server(self) -> None:
+        environment = "NODE_ROLE=peer\n" + SIGNAL_ENVIRONMENT
         with (
             patch.object(cluster_tests.Path, "read_text", return_value=environment),
-            patch.object(cluster_tests, "_unit_text", return_value="[Service]\n"),
+            patch.object(cluster_tests, "_unit_text", return_value=SIGNAL_UNIT),
             patch.object(
                 cluster_tests,
                 "service_state",
                 return_value={"active": True, "state": "active"},
             ),
             patch.object(
-                cluster_tests, "local_tcp_listener", return_value=(True, "")
-            ) as listener,
+                cluster_tests,
+                "http_json",
+                side_effect=[
+                    (200, {"status": "ok"}),
+                    (200, {"total_slots": 3, "modalities": {"vision": True}}),
+                    (200, [{"n_ctx": 196608} for _ in range(3)]),
+                ],
+            ),
         ):
             result = cluster_tests.configuration_test(
                 {
                     "role": "peer",
                     "local_ip": "10.200.0.2",
                     "peer_ip": "10.200.0.1",
-                    "rpc_port": 50053,
+                    "llama_url": "http://127.0.0.1:8081",
                     "expected_parallel_slots": 3,
                     "expected_context_per_slot": 196608,
                 }
@@ -110,9 +304,14 @@ class PeerConfigurationTests(unittest.TestCase):
 
         self.assertTrue(result.ok, result.render())
         self.assertIn(
-            "[PASS] RPC worker listens on 10.200.0.2:50053", result.lines
+            "[PASS] systemd enables draft-MTP with "
+            "/srv/models/mtp/Qwen3.8-Flash-Next-MTP-Q8_0.gguf",
+            result.lines,
         )
-        listener.assert_called_once_with("10.200.0.2", 50053)
+        self.assertIn(
+            "[PASS] local llama-server health endpoint reports ready",
+            result.lines,
+        )
 
 
 class DashboardCapacityTests(unittest.TestCase):
@@ -317,7 +516,7 @@ class DashboardCapacityTests(unittest.TestCase):
         cancel_event = threading.Event()
         expected = cluster_dashboard.TestResult("capacity", True)
         with patch.object(
-            cluster_dashboard, "capacity_test_series", return_value=expected
+            cluster_dashboard, "capacity_all_nodes_series", return_value=expected
         ) as capacity:
             result = execute(
                 {"llama_url": "http://127.0.0.1:8081"},
@@ -358,7 +557,7 @@ class DashboardRestartTests(unittest.TestCase):
                 return_value=("status", "history", "errors", "details"),
             ),
         ):
-            response = app.restart_server()
+            response = app.restart_server("controller")
 
         self.assertTrue(response[0].startswith("[PASS]"))
         run.assert_called_once_with(
@@ -634,30 +833,31 @@ class InstalledConfigurationTests(unittest.TestCase):
             rendered,
         )
 
-    def test_renders_installed_qwen_settings(self) -> None:
+    def test_renders_installed_model_settings(self) -> None:
         rendered = cluster_dashboard.render_installed_configuration(
             {
-                "model_alias": "qwen3.8-flash-next-q4",
-                "model_quant": "UD-Q4_K_XL",
-                "tensor_split": "20,80",
+                "model_alias": "qwen3.8-flash-next-q5",
+                "model_quant": "AP-Q5_K_M",
+                "mtp_file": "/srv/models/mtp/Qwen3.8-Flash-Next-MTP-Q8_0.gguf",
                 "kv_cache_type": "q8_0",
                 "installed_context_per_slot": 196608,
                 "installed_parallel_slots": 3,
             }
         )
 
-        self.assertIn("## Installed Qwen configuration", rendered)
+        self.assertIn("## Installed model configuration", rendered)
         self.assertIn(
-            "| qwen3.8-flash-next-q4 | UD-Q4_K_XL | "
-            "196,608 tokens per slot (192 Ki) | Native | q8_0 | 20,80 | 3 |",
+            "| qwen3.8-flash-next-q5 | AP-Q5_K_M | "
+            "196,608 tokens per slot (192 Ki) | Native | q8_0 | "
+            "MTP (Q8_0 draft) | 3 |",
             rendered,
         )
 
     def test_renders_yarn_configuration(self) -> None:
         rendered = cluster_dashboard.render_installed_configuration(
             {
-                "model_alias": "qwen3.8-flash-next-q4",
-                "model_quant": "UD-Q4_K_XL",
+                "model_alias": "qwen3.8-flash-next-q5",
+                "model_quant": "AP-Q5_K_M",
                 "installed_context_per_slot": 524288,
                 "installed_parallel_slots": 3,
                 "native_context_per_slot": 262144,
@@ -682,7 +882,9 @@ class CapacityTimeoutTests(unittest.TestCase):
             parallel_slots=3,
         )
 
-        self.assertEqual(timeout, 10800)
+        # Baseline is one 524,288-token slot per node; a 3x workload gets
+        # 3600 * safety 2 * 3 = 21600 seconds.
+        self.assertEqual(timeout, 21600)
 
     def test_explicit_timeout_overrides_automatic_timeout(self) -> None:
         timeout = cluster_tests._capacity_timeout(
@@ -759,7 +961,7 @@ class CapacityTimeoutTests(unittest.TestCase):
 
 
 class DashboardConfigurationTests(unittest.TestCase):
-    def test_defaults_to_two_installed_parallel_slots(self) -> None:
+    def test_defaults_to_one_installed_parallel_slot(self) -> None:
         with patch.object(
             cluster_monitor,
             "parse_env_file",
@@ -767,14 +969,16 @@ class DashboardConfigurationTests(unittest.TestCase):
         ):
             config = cluster_monitor.load_config()
 
-        self.assertEqual(config["parallel_slots"], 2)
-        self.assertEqual(config["expected_parallel_slots"], 2)
+        self.assertEqual(config["parallel_slots"], 1)
+        self.assertEqual(config["expected_parallel_slots"], 1)
         self.assertEqual(config["context_per_slot"], 524288)
         self.assertEqual(config["expected_context_per_slot"], 524288)
         self.assertEqual(config["context_scaling"], "yarn")
         self.assertEqual(config["yarn_rope_scale"], 2.0)
-        self.assertEqual(config["expected_tensor_split"], "20,80")
+        self.assertEqual(config["expected_model_quant"], "AP-Q5_K_M")
+        self.assertEqual(config["expected_model_revision"], "main")
         self.assertEqual(config["expected_kv_cache_type"], "q8_0")
+        self.assertNotIn("/srv/llama-rpc-cache", config["paths"])
 
     def test_preserves_smaller_timing_defaults_over_installed_capacity(self) -> None:
         cluster_environment = {
@@ -844,10 +1048,10 @@ class YarnConfigurationTests(unittest.TestCase):
         environment = "\n".join(
             (
                 "NODE_ROLE=server",
-                "MODEL_QUANT=UD-Q4_K_XL",
-                "MODEL_REVISION=f5d175de2cf7f720d45d6064019a81fcf056e986",
+                "MODEL_QUANT=AP-Q5_K_M",
+                "MODEL_REVISION=main",
                 "MMPROJ_FILE=/srv/models/mmproj-F16.gguf",
-                "TENSOR_SPLIT=20,80",
+                "MTP_FILE=/srv/models/mtp/Qwen3.8-Flash-Next-MTP-Q8_0.gguf",
                 "KV_CACHE_TYPE=q8_0",
                 "PARALLEL_SLOTS=3",
                 "CONTEXT_PER_SLOT=524288",
@@ -862,12 +1066,14 @@ class YarnConfigurationTests(unittest.TestCase):
                 "[Service]",
                 "ExecStart=/usr/local/bin/llama-server \\",
                 "  --parallel 3 \\",
-                "  --tensor-split 20,80 \\",
-                "  --kv-unified-per-slot 524288 \\",
+                "  --ctx-size 524288 \\",
                 "  --cache-type-k q8_0 \\",
                 "  --cache-type-v q8_0 \\",
                 f"  --mmproj {projector} \\" if projector else "",
                 f"  {projector_disabled} \\" if projector_disabled else "",
+                "  --spec-type draft-mtp \\",
+                "  --model-draft /srv/models/mtp/Qwen3.8-Flash-Next-MTP-Q8_0.gguf \\",
+                "  --no-spec-draft-backend-sampling \\",
                 "  --override-kv qwen4exp.context_length=int:524288 \\",
                 "  --rope-scaling yarn \\",
                 "  --rope-scale 2 \\",

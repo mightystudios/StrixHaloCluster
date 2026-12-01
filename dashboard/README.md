@@ -10,17 +10,18 @@ those components.
 Run the installer on the controller and worker after the normal cluster setup:
 
 ```bash
-# For two extended 512 Ki Q4 slots with controller ComfyUI headroom:
-# setup-qwen3d8.sh enables 2x YaRN automatically above the native 256 Ki limit.
-sudo bash setup-qwen3d8.sh --role server --user <linux-user> --quant Q4 --parallel 2 --balance 20,80 --context 512 --kv-cache q8_0 --skip-foundation
-sudo bash setup-qwen3d8.sh --role peer --user <linux-user> --quant Q4 --parallel 2 --balance 20,80 --context 512 --kv-cache q8_0 --skip-foundation
+# Per-node Signal serving: each node runs one llama-server with one 512 Ki
+# slot (2x YaRN above the native 256 Ki limit is automatic) and the MTP
+# draft head; remaining headroom per node is left for ComfyUI.
+sudo bash setup-qwen3d8.sh --role server --user <linux-user> --quant Q5 --context 512 --kv-cache q8_0 --skip-foundation
+sudo bash setup-qwen3d8.sh --role peer --user <linux-user> --quant Q5 --context 512 --kv-cache q8_0 --skip-foundation
 
 # Controller
 sudo bash dashboard/setup-dashboard.sh \
   --role server \
   --dashboard-host 0.0.0.0
 
-# Worker
+# Peer node
 sudo bash dashboard/setup-dashboard.sh --role peer
 ```
 
@@ -30,20 +31,22 @@ The installer reads `/etc/qwen3d8/cluster.env` and
 
 - `qwen3d8-node-agent.service` on both nodes
 - `qwen3d8-dashboard.service` on the controller
-- `qwen3d8-server-restart.service` on the controller
+- `qwen3d8-server-restart.service` on both nodes
 - `qwen3d8-comfyui-restart.service` on both nodes
 
 Rerunning the installer copies the current dashboard files and restarts its
 managed services, so it is also the supported way to deploy dashboard updates.
-When deploying this update to an existing cluster, rerun the worker installer
+When deploying this update to an existing cluster, rerun the peer installer
 first and the controller installer second so the private restart endpoint is
 available when the new dashboard becomes active.
 
-The controller dashboard includes a **Restart Qwen server** button. It starts a
-dedicated root-owned systemd helper through a polkit rule restricted to the
-dashboard service account; it cannot directly control arbitrary services.
-Restarting interrupts active inference requests, and the dashboard remains
-degraded until the model finishes loading.
+The controller dashboard includes **Restart controller model server**,
+**Restart peer model server**, and **Restart both model servers** buttons.
+Controller restarts start a dedicated root-owned systemd helper through a
+polkit rule restricted to the dashboard service account. Peer restarts go
+through the private node-agent endpoint, which can start only the dedicated
+helper. Restarting interrupts active inference requests, and the dashboard
+remains degraded until the model finishes loading.
 
 The dashboard also includes **Restart controller ComfyUI**, **Restart peer
 ComfyUI**, and **Start/restart both ComfyUI instances** controls. Each node has a
@@ -53,18 +56,20 @@ even if one restart fails and reports each result. Restarting ComfyUI
 interrupts active workflows on the selected node, so use these controls only
 after current jobs finish.
 
-The default workload profile keeps peer ComfyUI disabled at boot. The peer
-restart control starts that standby service for the current boot and reduces
-the memory available to Qwen RPC. Use controller ComfyUI for concurrent
-two-user Qwen operation; activate peer ComfyUI only when Qwen is idle.
+Peer ComfyUI is enabled at boot. Its service waits for the shared NFS
+workspace and local llama-server health endpoint before initializing, so the
+large model load can establish its GPU allocation first. Run ComfyUI's setup
+installer on the peer to deploy the wait gate and update an existing service.
+Each node reserves its remaining GTT window for ComfyUI; the heaviest
+workflows run best on the node whose model slot is idle.
 
-The worker agent listens only on the private cluster address. The dashboard
+The peer agent listens only on the private cluster address. The dashboard
 defaults to port `7860`; the agent defaults to port `8765`. UFW rules are
 added for the private agent link and the configured LAN networks. Its
-`POST /actions/restart-comfyui` endpoint is enabled only for the worker role,
-accepts requests only from the configured controller private IP, honors the
-optional agent token, and can start only the dedicated ComfyUI helper. It
-cannot control arbitrary systemd units.
+`POST /actions/restart-comfyui` and `POST /actions/restart-server` endpoints
+are enabled only for the peer role, accept requests only from the configured
+controller private IP, honor the optional agent token, and can start only
+their dedicated helper unit. They cannot control arbitrary systemd units.
 
 The capacity-test defaults are configurable at install time:
 
@@ -85,8 +90,8 @@ repetitions. The generated context budget includes the output token count and
 the safety margin. It also reads `CONTEXT_PER_SLOT` and `PARALLEL_SLOTS` from
 `/etc/qwen3d8/cluster.env`, which is written by `setup-qwen3d8.sh`; those
 installed values remain the source of truth for configuration checks.
-For Q4, `--context 512` configures a 512 Ki per-slot context with 2x YaRN
-scaling from the model's native 256 Ki window.
+`--context 512` configures a 512 Ki per-slot context with 2x YaRN scaling
+from the model's native 256 Ki window.
 
 Because the dashboard can start a large capacity test and restart cluster
 services, use basic authentication when it is reachable by more than a fully
@@ -111,12 +116,14 @@ python3 dashboard/cluster_tests.py --config /etc/qwen3d8/dashboard.json usb4
 python3 dashboard/cluster_tests.py --config /etc/qwen3d8/dashboard.json all
 ```
 
-The configuration check verifies that the controller loads its vision projector
-and reports image support.
+The configuration check verifies, on the node where it runs, that the local
+llama-server loads its vision projector, reports image support, and uses the
+Signal draft-MTP recipe. On the controller it also pings the peer
+llama-server health endpoint.
 
 The capacity test sends the configured number of concurrent synthetic requests
-to `llama-server`. The prompt input and output token counts are separate
-settings. Override them for a one-off CLI run:
+to each node's `llama-server` in turn and reports per-node medians. The
+prompt input and output token counts are separate settings. Override them for a one-off CLI run:
 
 ```bash
 python3 dashboard/cluster_tests.py \
@@ -146,13 +153,14 @@ generation bug reproduced across ROCm, CUDA, and Vulkan backends (see
 [ggml-org/llama.cpp#26381](https://github.com/ggml-org/llama.cpp/issues/26381)
 and [ggml-org/llama.cpp#20260](https://github.com/ggml-org/llama.cpp/issues/20260)),
 not a cluster misconfiguration. `setup-qwen3d8.sh` applies a small vendored
-patch (see [`patches/README.md`](../patches/README.md)) to the pinned
-llama.cpp build so a failed final parse salvages whatever content was
-recognized instead of throwing, which removes this error for any request
-where at least some output was parseable. The capacity test still retries an
-affected slot up to twice and notes the retry in its output, as a safety net
-for the rare case where nothing at all was parseable, and for deployments
-running an unpatched llama.cpp build.
+patch (see [`patches/README.md`](../patches/README.md)) when it still applies
+to the selected llama.cpp build so a failed final parse salvages whatever
+content was recognized instead of throwing, which removes this error for any
+request where at least some output was parseable. When the patch no longer
+applies to a newer `LLAMA_CPP_COMMIT`, the installer skips it with a warning.
+The capacity test still retries an affected slot up to twice and notes the
+retry in its output, as a safety net for the rare case where nothing at all
+was parseable, and for deployments running an unpatched llama.cpp build.
 
 Each completed capacity request records prompt tokens/s, generation tokens/s,
 wall-clock throughput, token counts, context size, and concurrency in the
@@ -164,28 +172,31 @@ inference is active.
 
 ## Dashboard contents
 
-The **Service controls** section provides separate Qwen, controller ComfyUI,
-peer ComfyUI, and combined ComfyUI restart buttons. Every restart requires a
-browser confirmation and is refused while a dashboard diagnostic is running.
+The **Service controls** section provides controller, peer, and combined model
+server restart buttons plus controller, peer, and combined ComfyUI restart
+buttons. Every restart requires a browser confirmation and is refused while a
+dashboard diagnostic is running.
 
 The status area refreshes every five seconds and reports:
 
-- installed Qwen model, quantization, per-slot context window, and slot count
-- controller and worker health
-- active inference slots and configured slot capacity
+- installed Signal model tier, per-slot context window, MTP status, and slot
+  count per node
+- controller and peer health, including the peer llama-server state reported
+  by its node agent
+- active inference slots across both nodes and total configured slot capacity
 - used and available system RAM, swap, load, uptime, and disk space
 - kernel temperature sensors and fan RPM readings when exposed by `hwmon`
 - AMD DRM VRAM/GTT readings and the configured TTM limit when exposed by sysfs
-- Qwen, RPC, Nginx, and ComfyUI service state
-- USB4 link state and the established controller-to-worker RPC connection
+- model server, Nginx, and ComfyUI service state
+- USB4 link state and whether the local llama-server listener is bound
 
 The dashboard counts active llama.cpp slots as active inference users. The
 current API does not authenticate human identities, so an idle Open WebUI
 browser session cannot be distinguished from an idle client connection.
 
-The controller checks its existing RPC connection rather than opening a second
-connection to `ggml-rpc-server`, which serves one controller connection at a
-time. The worker reports whether its private RPC listener is bound locally.
+Each node reports its own llama-server health, slots, and local listener
+state; the controller router load-balances the shared `/v1` endpoint across
+the two nodes with conversation affinity.
 
 The USB4 throughput test is executed by the worker agent against the
 controller's existing private `iperf3` service, then reports both worker-to-
@@ -197,3 +208,6 @@ terminates an active USB4 `iperf3` subprocess. The error log records telemetry
 errors, failed assertions, warnings, and cancellation requests.
 
 ![sample dashboard](./dashboard.png)
+
+scroll to the bottom of the dashboard for server controls and benchmark tests:
+![sample dashboard](./controls.png)

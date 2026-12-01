@@ -1,8 +1,15 @@
 # Vendored llama.cpp patches
 
-This directory holds small, source patches applied to the pinned `llama.cpp`
+This directory holds small, source patches applied to the `llama.cpp`
 checkout during `setup-qwen3d8.sh`'s build step. Patches are applied
 automatically; nothing here needs to be run by hand.
+
+Because these patches were written against a specific historical commit, the
+installer checks each one against the selected `LLAMA_CPP_COMMIT`: it is
+applied when it applies cleanly and skipped with a warning when it does not
+(on a floating ref such as the default `main`). With a pinned 40-character
+commit that does not accept a patch, the build fails instead so reproducible
+deployments stay honest.
 
 ComfyUI patches are kept in [`patches/comfyui/`](comfyui/) so the
 `setup-qwen3d8.sh` root-level `patches/*.patch` loop cannot apply them to
@@ -42,8 +49,11 @@ upstream has changed the surrounding code.
 
 ## `llama-cpp-427291b-rpc-cache-weights-only.patch`
 
-Targets commit `427291b5b34cd914a31b3fd3b61a68f6184f4b9f` (the commit pinned
-by `LLAMA_CPP_COMMIT` in `setup-qwen3d8.sh`).
+**Not applied in the current topology.** The Signal per-node deployment does
+not run `ggml-rpc-server`, so `setup-qwen3d8.sh` always skips this patch. It
+is retained only as history for the retired two-node RPC design.
+
+Targets commit `427291b5b34cd914a31b3fd3b61a68f6184f4b9f`.
 
 The pinned RPC backend's local cache path caches every RPC tensor transfer
 larger than 10 MiB. During long capacity tests that includes compute-buffer

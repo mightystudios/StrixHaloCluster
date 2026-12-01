@@ -33,6 +33,7 @@ CLUSTER_MTU="${CLUSTER_MTU:-1500}"
 CLUSTER_AUTO_AUTHORIZE="${CLUSTER_AUTO_AUTHORIZE:-1}"
 CLUSTER_TUNE_SYSCTL="${CLUSTER_TUNE_SYSCTL:-1}"
 RPC_PORT="${RPC_PORT:-50053}"
+LLAMA_PORT="${LLAMA_PORT:-8081}"
 IPERF_PORT="${IPERF_PORT:-5201}"
 
 XFER_ROOT="${XFER_ROOT:-/srv/xfer}"
@@ -105,7 +106,8 @@ Options:
   --cluster-net <a.b.c>       First three octets (default: $CLUSTER_NET)
   --cluster-iface <name>      Stable USB4 interface name (default: $CLUSTER_IFACE)
   --cluster-mtu <bytes>       USB4 MTU on both nodes (default: $CLUSTER_MTU)
-  --rpc-port <port>           Private ggml RPC port (default: $RPC_PORT)
+  --rpc-port <port>           Legacy ggml RPC port (unused since per-node serving)
+  --llama-port <port>         llama-server HTTP port on every node (default: $LLAMA_PORT)
   --no-usb4-auto-authorize   Require manual USB4 peer authorization
   --no-usb4-tuning          Do not install private-link TCP tuning
   --user <name>              Desktop/share owner (default: invoking sudo user)
@@ -167,6 +169,11 @@ while [ "$#" -gt 0 ]; do
     --rpc-port)
       need_arg "$1" "${2:-}"
       RPC_PORT="$2"
+      shift
+      ;;
+    --llama-port)
+      need_arg "$1" "${2:-}"
+      LLAMA_PORT="$2"
       shift
       ;;
     --no-usb4-auto-authorize)
@@ -340,7 +347,7 @@ if [ "$INSTALL_USB4" = "1" ]; then
     && [ "$CLUSTER_MTU" -ge 1280 ] \
     && [ "$CLUSTER_MTU" -le 65520 ] \
     || die "USB4 MTU must be between 1280 and 65520"
-  for port in "$RPC_PORT" "$IPERF_PORT"; do
+  for port in "$RPC_PORT" "$LLAMA_PORT" "$IPERF_PORT"; do
     [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] \
       || die "invalid USB4 service port: $port"
   done
@@ -1065,6 +1072,7 @@ CLUSTER_WORKER_IP=$CLUSTER_WORKER_IP
 CLUSTER_CIDR=$CLUSTER_CIDR
 CLUSTER_MTU=$CLUSTER_MTU
 RPC_PORT=$RPC_PORT
+LLAMA_PORT=$LLAMA_PORT
 IPERF_PORT=$IPERF_PORT
 USB4ENV
   chmod 0644 /etc/default/usb4-cluster
@@ -1888,10 +1896,14 @@ configure_firewall() {
   if [ "$INSTALL_USB4" = "1" ]; then
     ufw allow in on "$CLUSTER_IFACE" from "$CLUSTER_PEER_IP" \
       to "$CLUSTER_LOCAL_IP" port "$IPERF_PORT" proto tcp >/dev/null
+    # Per-node serving: the controller router reaches the peer llama-server
+    # over the private link. The legacy RPC port rule is removed on reruns.
     if [ "$NODE_ROLE" = "peer" ]; then
       ufw allow in on "$CLUSTER_IFACE" from "$CLUSTER_PEER_IP" \
-        to "$CLUSTER_LOCAL_IP" port "$RPC_PORT" proto tcp >/dev/null
+        to "$CLUSTER_LOCAL_IP" port "$LLAMA_PORT" proto tcp >/dev/null
     fi
+    ufw --force delete in on "$CLUSTER_IFACE" from "$CLUSTER_PEER_IP" \
+      to "$CLUSTER_LOCAL_IP" port "$RPC_PORT" proto tcp >/dev/null 2>&1 || true
   fi
 
   yes | ufw enable >/dev/null 2>&1 || true

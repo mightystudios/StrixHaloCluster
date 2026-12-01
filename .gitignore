@@ -20,6 +20,8 @@ Desktop.ini
 # GoPilot and TurboPilot (my own tools)
 .GoPilot/
 .TurboPilot/
+.session/
+.pytest_cache/
 
 # Dashboard runtime artifacts
 dashboard/__pycache__/

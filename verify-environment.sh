@@ -21,7 +21,7 @@ CLUSTER_LOCAL_IP="${CLUSTER_LOCAL_IP:-}"
 CLUSTER_PEER_IP="${CLUSTER_PEER_IP:-}"
 CLUSTER_CIDR="${CLUSTER_CIDR:-30}"
 CLUSTER_MTU="${CLUSTER_MTU:-1500}"
-RPC_PORT="${RPC_PORT:-50053}"
+LLAMA_PORT="${LLAMA_PORT:-8081}"
 IPERF_PORT="${IPERF_PORT:-5201}"
 
 IPERF_MODE=auto
@@ -731,10 +731,10 @@ check_firewall() {
     fi
 
     if [ "$CLUSTER_ROLE" = "peer" ]; then
-      if grep -E "${RPC_PORT}/tcp on ${CLUSTER_IFACE}[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+${escaped_peer}" <<<"$rules" >/dev/null; then
-        pass "UFW permits private RPC traffic on $CLUSTER_IFACE"
+      if grep -E "${LLAMA_PORT}/tcp on ${CLUSTER_IFACE}[[:space:]]+ALLOW([[:space:]]+IN)?[[:space:]]+${escaped_peer}" <<<"$rules" >/dev/null; then
+        pass "UFW permits private llama-server traffic on $CLUSTER_IFACE"
       else
-        fail "UFW is missing the private RPC rule on $CLUSTER_IFACE"
+        fail "UFW is missing the private llama-server rule on $CLUSTER_IFACE"
       fi
     fi
   fi

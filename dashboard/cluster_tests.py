@@ -27,7 +27,6 @@ try:
         collect_cluster_snapshots,
         http_json,
         http_post_json,
-        local_tcp_listener,
         load_config,
         read_token,
         service_state,
@@ -37,7 +36,6 @@ except ImportError:
         collect_cluster_snapshots,
         http_json,
         http_post_json,
-        local_tcp_listener,
         load_config,
         read_token,
         service_state,
@@ -59,11 +57,11 @@ except ImportError:
     )
 
 
-TARGET_PARALLEL_SLOTS = 2
+TARGET_PARALLEL_SLOTS = 1
 TARGET_CONTEXT_TOKENS = 524288
 TARGET_NATIVE_CONTEXT_TOKENS = 262144
-TARGET_MODEL_REVISION = "f5d175de2cf7f720d45d6064019a81fcf056e986"
-TARGET_TENSOR_SPLIT = "20,80"
+TARGET_MODEL_REVISION = "main"
+TARGET_MODEL_QUANT = "AP-Q5_K_M"
 TARGET_KV_CACHE_TYPE = "q8_0"
 DEFAULT_OUTPUT_TOKENS = 2048
 DEFAULT_TEST_SAFETY_MARGIN = 96
@@ -243,8 +241,8 @@ def configuration_test(
     cancel_event: threading.Event | None = None,
     progress: Callable[..., Any] | None = None,
 ) -> TestResult:
-    result = TestResult("Effective Qwen configuration", True)
-    _progress(progress, 0.05, "Configuration: reading installed Qwen settings")
+    result = TestResult("Effective Signal model configuration", True)
+    _progress(progress, 0.05, "Configuration: reading installed model settings")
     if cancel_event and cancel_event.is_set():
         _warn(result, "test cancelled before starting")
         result.ok = False
@@ -261,9 +259,7 @@ def configuration_test(
     expected_revision = str(
         config.get("expected_model_revision", TARGET_MODEL_REVISION)
     )
-    expected_split = str(
-        config.get("expected_tensor_split", TARGET_TENSOR_SPLIT)
-    )
+    expected_quant = str(config.get("expected_model_quant", TARGET_MODEL_QUANT))
     expected_kv_cache = str(
         config.get("expected_kv_cache_type", TARGET_KV_CACHE_TYPE)
     )
@@ -283,10 +279,15 @@ def configuration_test(
             key, value = line.split("=", 1)
             env[key.strip()] = value.strip()
 
-    if "Q4" in env.get("MODEL_QUANT", "").upper():
-        _pass(result, f"Q4 model selected: {env.get('MODEL_QUANT')}")
+    actual_quant = env.get("MODEL_QUANT", "")
+    if actual_quant == expected_quant:
+        _pass(result, f"Signal tier selected: {actual_quant}")
     else:
-        _fail(result, f"expected a Q4 model, found {env.get('MODEL_QUANT', 'unset')}")
+        _fail(
+            result,
+            f"expected the {expected_quant} Signal tier, "
+            f"found {actual_quant or 'unset'}",
+        )
 
     actual_revision = env.get("MODEL_REVISION")
     if actual_revision == expected_revision:
@@ -298,15 +299,10 @@ def configuration_test(
             f"{actual_revision or 'unset'}; expected {expected_revision}",
         )
 
-    actual_split = env.get("TENSOR_SPLIT")
-    if actual_split == expected_split:
-        _pass(result, f"cluster.env declares tensor split {actual_split}")
+    if env.get("MTP_FILE", "").endswith(".gguf"):
+        _pass(result, f"cluster.env pins the MTP draft head {env['MTP_FILE']}")
     else:
-        _fail(
-            result,
-            f"cluster.env declares split {actual_split or 'unset'}; "
-            f"expected {expected_split}",
-        )
+        _fail(result, "cluster.env has no MTP draft head (MTP_FILE unset)")
 
     actual_kv_cache = env.get("KV_CACHE_TYPE")
     if actual_kv_cache == expected_kv_cache:
@@ -358,11 +354,8 @@ def configuration_test(
                 f"override={expected_override}",
             )
 
-    service_name = (
-        "qwen3d8-server.service"
-        if env.get("NODE_ROLE", config.get("role")) == "server"
-        else "qwen3d8-rpc.service"
-    )
+    # In the per-node Signal topology every node runs the same service.
+    service_name = "qwen3d8-server.service"
     state = service_state(service_name)
     if state.get("active"):
         _pass(result, f"{service_name} is active")
@@ -374,145 +367,156 @@ def configuration_test(
         _fail(result, f"unit definition is unavailable: {service_name}")
         return result
 
-    if service_name == "qwen3d8-server.service":
-        _progress(progress, 0.35, "Configuration: checking llama-server")
-        unit_slots = _flag_value(unit_text, "--parallel")
-        unit_context = _flag_value(unit_text, "--kv-unified-per-slot")
-        unit_split = _flag_value(unit_text, "--tensor-split")
-        unit_cache_k = _flag_value(unit_text, "--cache-type-k")
-        unit_cache_v = _flag_value(unit_text, "--cache-type-v")
-        unit_mmproj = _flag_value(unit_text, "--mmproj")
-        expected_mmproj = env.get("MMPROJ_FILE")
-        unit_flags = unit_text.split()
+    _progress(progress, 0.35, "Configuration: checking llama-server")
+    unit_slots = _flag_value(unit_text, "--parallel")
+    unit_context = _flag_value(unit_text, "--ctx-size")
+    unit_cache_k = _flag_value(unit_text, "--cache-type-k")
+    unit_cache_v = _flag_value(unit_text, "--cache-type-v")
+    unit_mmproj = _flag_value(unit_text, "--mmproj")
+    unit_spec_type = _flag_value(unit_text, "--spec-type")
+    unit_model_draft = _flag_value(unit_text, "--model-draft")
+    expected_mmproj = env.get("MMPROJ_FILE")
+    expected_mtp = env.get("MTP_FILE")
+    unit_flags = unit_text.split()
+    if (
+        expected_mmproj
+        and unit_mmproj == expected_mmproj
+        and "--no-mmproj" not in unit_flags
+        and "--no-mmproj-auto" not in unit_flags
+    ):
+        _pass(result, f"systemd loads vision projector {unit_mmproj}")
+    else:
+        _fail(result, "systemd vision projector is missing, mismatched, or disabled")
+    if unit_slots == str(expected_slots):
+        _pass(result, f"systemd starts llama-server with --parallel {unit_slots}")
+    else:
+        _fail(
+            result,
+            f"systemd uses --parallel {unit_slots or 'unset'}; expected {expected_slots}",
+        )
+    if unit_context == str(expected_context):
+        _pass(
+            result,
+            f"systemd starts llama-server with --ctx-size {unit_context}",
+        )
+    else:
+        _fail(
+            result,
+            f"systemd uses --ctx-size {unit_context or 'unset'}; "
+            f"expected {expected_context}",
+        )
+    if unit_spec_type == "draft-mtp" and (
+        not expected_mtp or unit_model_draft == expected_mtp
+    ):
+        _pass(result, f"systemd enables draft-MTP with {unit_model_draft}")
+    else:
+        _fail(
+            result,
+            "systemd speculative decoding is not the Signal MTP recipe; "
+            f"found --spec-type {unit_spec_type or 'unset'} "
+            f"--model-draft {unit_model_draft or 'unset'}; "
+            f"expected draft-mtp with {expected_mtp or 'a draft head'}",
+        )
+    if "--no-spec-draft-backend-sampling" in unit_flags:
+        _pass(result, "systemd keeps draft verification inside the sampler")
+    else:
+        _fail(
+            result,
+            "systemd is missing --no-spec-draft-backend-sampling; "
+            "accepted draft tokens bypass min-p without it",
+        )
+    if unit_cache_k == expected_kv_cache and unit_cache_v == expected_kv_cache:
+        _pass(result, f"systemd uses {expected_kv_cache} K/V cache")
+    else:
+        _fail(
+            result,
+            "systemd uses K/V cache "
+            f"{unit_cache_k or 'unset'}/{unit_cache_v or 'unset'}; "
+            f"expected {expected_kv_cache}/{expected_kv_cache}",
+        )
+    if requires_yarn:
+        expected_override = f"qwen4exp.context_length=int:{expected_context}"
+        unit_scaling = _flag_value(unit_text, "--rope-scaling")
+        unit_scale = _flag_value(unit_text, "--rope-scale")
+        unit_origin = _flag_value(unit_text, "--yarn-orig-ctx")
+        unit_override = _flag_value(unit_text, "--override-kv")
         if (
-            expected_mmproj
-            and unit_mmproj == expected_mmproj
-            and "--no-mmproj" not in unit_flags
-            and "--no-mmproj-auto" not in unit_flags
+            unit_scaling == "yarn"
+            and _matches_float(unit_scale, expected_yarn_scale)
+            and unit_origin == str(native_context)
+            and unit_override == expected_override
         ):
-            _pass(result, f"systemd loads vision projector {unit_mmproj}")
-        else:
-            _fail(result, "systemd vision projector is missing, mismatched, or disabled")
-        if unit_slots == str(expected_slots):
-            _pass(result, f"systemd starts llama-server with --parallel {unit_slots}")
-        else:
-            _fail(
-                result,
-                f"systemd uses --parallel {unit_slots or 'unset'}; expected {expected_slots}",
-            )
-        if unit_context == str(expected_context):
             _pass(
                 result,
-                "systemd starts llama-server with "
-                f"--kv-unified-per-slot {unit_context}",
+                f"systemd enables YaRN {expected_yarn_scale:g}x and "
+                "overrides the model context limit",
             )
         else:
             _fail(
                 result,
-                "systemd uses "
-                f"--kv-unified-per-slot {unit_context or 'unset'}; "
-                f"expected {expected_context}",
+                "systemd YaRN settings are invalid; expected "
+                f"--rope-scaling yarn --rope-scale {expected_yarn_scale:g} "
+                f"--yarn-orig-ctx {native_context} --override-kv "
+                f"{expected_override}",
             )
-        if unit_split == expected_split:
-            _pass(result, f"systemd uses tensor split {unit_split}")
-        else:
-            _fail(
-                result,
-                f"systemd uses tensor split {unit_split or 'unset'}; "
-                f"expected {expected_split}",
-            )
-        if unit_cache_k == expected_kv_cache and unit_cache_v == expected_kv_cache:
-            _pass(result, f"systemd uses {expected_kv_cache} K/V cache")
-        else:
-            _fail(
-                result,
-                "systemd uses K/V cache "
-                f"{unit_cache_k or 'unset'}/{unit_cache_v or 'unset'}; "
-                f"expected {expected_kv_cache}/{expected_kv_cache}",
-            )
-        if requires_yarn:
-            expected_override = f"qwen4exp.context_length=int:{expected_context}"
-            unit_scaling = _flag_value(unit_text, "--rope-scaling")
-            unit_scale = _flag_value(unit_text, "--rope-scale")
-            unit_origin = _flag_value(unit_text, "--yarn-orig-ctx")
-            unit_override = _flag_value(unit_text, "--override-kv")
-            if (
-                unit_scaling == "yarn"
-                and _matches_float(unit_scale, expected_yarn_scale)
-                and unit_origin == str(native_context)
-                and unit_override == expected_override
-            ):
-                _pass(
-                    result,
-                    f"systemd enables YaRN {expected_yarn_scale:g}x and "
-                    "overrides the model context limit",
-                )
-            else:
-                _fail(
-                    result,
-                    "systemd YaRN settings are invalid; expected "
-                    f"--rope-scaling yarn --rope-scale {expected_yarn_scale:g} "
-                    f"--yarn-orig-ctx {native_context} --override-kv "
-                    f"{expected_override}",
-                )
 
-        base_url = str(config.get("llama_url", "")).rstrip("/")
-        health_status, health_body = http_json(f"{base_url}/health", timeout=5)
-        if health_status == 200:
-            _pass(result, "llama-server health endpoint reports ready")
-        else:
-            _fail(result, f"llama-server health returned {health_status}: {health_body}")
-
-        props_status, props_body = http_json(f"{base_url}/props", timeout=5)
-        if props_status == 200 and isinstance(props_body, dict):
-            runtime_slots = props_body.get("total_slots")
-            if runtime_slots == expected_slots:
-                _pass(result, f"runtime reports total_slots={runtime_slots}")
-            else:
-                _fail(
-                    result,
-                    f"runtime reports total_slots={runtime_slots}; expected {expected_slots}",
-                )
-            modalities = props_body.get("modalities")
-            if isinstance(modalities, dict) and modalities.get("vision") is True:
-                _pass(result, "runtime reports vision support")
-            else:
-                _fail(result, "runtime does not report vision support")
-        else:
-            _fail(result, f"could not read /props: {props_body}")
-
-        slots_status, slots_body = http_json(f"{base_url}/slots", timeout=5)
-        if slots_status == 200 and isinstance(slots_body, list):
-            contexts = [
-                slot.get("n_ctx")
-                for slot in slots_body
-                if isinstance(slot, dict)
-            ]
-            if len(slots_body) == expected_slots and len(contexts) == len(slots_body) and all(
-                value == expected_context for value in contexts
-            ):
-                _pass(
-                    result,
-                    f"runtime exposes {len(slots_body)} slots at {expected_context} tokens each",
-                )
-            else:
-                _fail(
-                    result,
-                    f"runtime slot contexts are {contexts}; "
-                    f"expected {expected_slots} x {expected_context}",
-                )
-        else:
-            _fail(result, f"could not read /slots: {slots_body}")
+    base_url = str(config.get("llama_url", "")).rstrip("/")
+    health_status, health_body = http_json(f"{base_url}/health", timeout=5)
+    if health_status == 200:
+        _pass(result, "local llama-server health endpoint reports ready")
     else:
-        local_ip = str(config.get("local_ip", ""))
-        rpc_port = int(config.get("rpc_port", 50053))
-        listening, error = local_tcp_listener(local_ip, rpc_port)
-        if listening:
-            _pass(result, f"RPC worker listens on {local_ip}:{rpc_port}")
+        _fail(result, f"local llama-server health returned {health_status}: {health_body}")
+
+    props_status, props_body = http_json(f"{base_url}/props", timeout=5)
+    if props_status == 200 and isinstance(props_body, dict):
+        runtime_slots = props_body.get("total_slots")
+        if runtime_slots == expected_slots:
+            _pass(result, f"runtime reports total_slots={runtime_slots}")
         else:
             _fail(
                 result,
-                f"RPC worker listener {local_ip}:{rpc_port} is unavailable: {error}",
+                f"runtime reports total_slots={runtime_slots}; expected {expected_slots}",
+            )
+        modalities = props_body.get("modalities")
+        if isinstance(modalities, dict) and modalities.get("vision") is True:
+            _pass(result, "runtime reports vision support")
+        else:
+            _fail(result, "runtime does not report vision support")
+    else:
+        _fail(result, f"could not read /props: {props_body}")
+
+    slots_status, slots_body = http_json(f"{base_url}/slots", timeout=5)
+    if slots_status == 200 and isinstance(slots_body, list):
+        contexts = [
+            slot.get("n_ctx")
+            for slot in slots_body
+            if isinstance(slot, dict)
+        ]
+        if len(slots_body) == expected_slots and len(contexts) == len(slots_body) and all(
+            value == expected_context for value in contexts
+        ):
+            _pass(
+                result,
+                f"runtime exposes {len(slots_body)} slots at {expected_context} tokens each",
+            )
+        else:
+            _fail(
+                result,
+                f"runtime slot contexts are {contexts}; "
+                f"expected {expected_slots} x {expected_context}",
+            )
+    else:
+        _fail(result, f"could not read /slots: {slots_body}")
+
+    peer_url = str(config.get("peer_llama_url", "")).rstrip("/")
+    if peer_url and env.get("NODE_ROLE", config.get("role")) == "server":
+        peer_status, peer_body = http_json(f"{peer_url}/health", timeout=5)
+        if peer_status == 200:
+            _pass(result, "peer llama-server health endpoint reports ready")
+        else:
+            _fail(
+                result,
+                f"peer llama-server health returned {peer_status}: {peer_body}",
             )
 
     result.details = {
@@ -520,13 +524,14 @@ def configuration_test(
         "expected_context_per_slot": expected_context,
         "native_context_per_slot": native_context,
         "expected_model_revision": expected_revision,
-        "expected_tensor_split": expected_split,
+        "expected_model_quant": expected_quant,
         "expected_kv_cache_type": expected_kv_cache,
         "requires_yarn": requires_yarn,
         "environment": env,
     }
     _progress(progress, 1.0, "Configuration: complete")
     return result
+
 
 
 def runtime_health_test(
@@ -588,8 +593,10 @@ def capacity_test(
     cancel_event: threading.Event | None = None,
     progress: Callable[..., Any] | None = None,
     record_metrics: bool = True,
+    node_label: str = "controller",
+    base_url: str | None = None,
 ) -> TestResult:
-    base_url = str(config.get("llama_url", "")).rstrip("/")
+    base_url = (base_url or str(config.get("llama_url", ""))).rstrip("/")
     output_tokens = int(
         output_tokens
         if output_tokens is not None
@@ -622,7 +629,8 @@ def capacity_test(
             + safety_margin
         )
     result = TestResult(
-        f"Capacity test ({_token_context_label(target_context)} per slot, "
+        f"Capacity test [{node_label}] "
+        f"({_token_context_label(target_context)} per slot, "
         f"{target_parallel} slots)",
         True,
     )
@@ -633,7 +641,7 @@ def capacity_test(
     _progress(
         progress,
         0.03,
-        f"Capacity: preparing {target_parallel} slots at "
+        f"Capacity [{node_label}]: preparing {target_parallel} slots at "
         f"{_token_context_label(target_context)} each",
     )
     if target_parallel < 1:
@@ -973,6 +981,8 @@ def capacity_test_series(
     repetitions: int = DEFAULT_CAPACITY_REPETITIONS,
     cancel_event: threading.Event | None = None,
     progress: Callable[..., Any] | None = None,
+    node_label: str = "controller",
+    base_url: str | None = None,
 ) -> TestResult:
     """Run an optional warmup followed by repeated measurements."""
 
@@ -981,7 +991,8 @@ def capacity_test_series(
     except (TypeError, ValueError):
         repetitions = DEFAULT_CAPACITY_REPETITIONS
     result = TestResult(
-        f"Capacity timing test (median of {repetitions} measurements)",
+        f"Capacity timing test [{node_label}] "
+        f"(median of {repetitions} measurements)",
         True,
     )
     if repetitions < 1:
@@ -1031,6 +1042,8 @@ def capacity_test_series(
             cancel_event=cancel_event,
             progress=child_progress,
             record_metrics=False,
+            node_label=node_label,
+            base_url=base_url,
         )
 
     cycle_index = 0
@@ -1145,6 +1158,80 @@ def capacity_test_series(
     return result
 
 
+def capacity_all_nodes_series(
+    config: dict[str, Any],
+    context_tokens: int | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    parallel: int | None = None,
+    warmup: bool | None = None,
+    repetitions: int | None = None,
+    cancel_event: threading.Event | None = None,
+    progress: Callable[..., Any] | None = None,
+) -> TestResult:
+    """Run the capacity timing series on each node's llama-server."""
+
+    result = TestResult("Capacity timing test (both nodes)", True)
+    effective_warmup = (
+        bool(warmup)
+        if warmup is not None
+        else bool(config.get("capacity_test_warmup", True))
+    )
+    effective_repetitions = (
+        int(repetitions)
+        if repetitions is not None
+        else int(config.get("capacity_test_repetitions", 3))
+    )
+
+    nodes: list[tuple[str, str]] = [
+        ("controller", str(config.get("llama_url", "")).rstrip("/"))
+    ]
+    peer_url = str(config.get("peer_llama_url", "")).rstrip("/")
+    if peer_url:
+        nodes.append(("peer", peer_url))
+
+    summaries: list[str] = []
+    for index, (label, base_url) in enumerate(nodes):
+        start = index / len(nodes)
+        end = (index + 1) / len(nodes)
+
+        def child_progress(
+            value: float, desc: str = "", start=start, end=end, label=label
+        ) -> None:
+            _progress(progress, start + (end - start) * value, f"{label}: {desc}")
+
+        if not base_url:
+            _fail(result, f"{label}: llama-server URL is not configured")
+            continue
+        node_result = capacity_test_series(
+            config,
+            context_tokens=context_tokens,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            parallel=parallel,
+            warmup=effective_warmup,
+            repetitions=effective_repetitions,
+            cancel_event=cancel_event,
+            progress=child_progress,
+            node_label=label,
+            base_url=base_url,
+        )
+        result.ok = result.ok and node_result.ok
+        result.lines.append(node_result.render())
+        result.details[label] = node_result.details
+        median = node_result.details.get("median", {})
+        if isinstance(median, dict):
+            summaries.append(
+                f"{label}: median prompt "
+                f"{_rate_text(median.get('prompt_tokens_per_second'))}, "
+                "generation "
+                f"{_rate_text(median.get('generation_tokens_per_second'))}"
+            )
+    for summary in summaries:
+        result.lines.append(f"[INFO] {summary}")
+    return result
+
+
 def usb4_test(
     config: dict[str, Any],
     cancel_event: threading.Event | None = None,
@@ -1211,9 +1298,9 @@ def full_test(
 ) -> TestResult:
     result = TestResult("Full cluster diagnostic", True)
     tests = (
-        ("Effective Qwen configuration", configuration_test),
+        ("Effective Signal model configuration", configuration_test),
         ("Cluster runtime health", runtime_health_test),
-        ("Capacity test", capacity_test),
+        ("Capacity test (both nodes)", capacity_all_nodes_series),
         ("USB4 throughput", usb4_test),
     )
     results = []
@@ -1303,22 +1390,14 @@ def main() -> int:
     elif args.command == "runtime":
         result = runtime_health_test(config)
     elif args.command == "capacity":
-        result = capacity_test_series(
+        result = capacity_all_nodes_series(
             config,
             context_tokens=args.context_tokens,
             input_tokens=args.input_tokens,
             output_tokens=args.output_tokens,
             parallel=args.parallel,
-            warmup=(
-                bool(args.warmup)
-                if args.warmup is not None
-                else bool(config.get("capacity_test_warmup", True))
-            ),
-            repetitions=(
-                args.repetitions
-                if args.repetitions is not None
-                else int(config.get("capacity_test_repetitions", 3))
-            ),
+            warmup=args.warmup,
+            repetitions=args.repetitions,
         )
     elif args.command == "usb4":
         result = usb4_test(config)

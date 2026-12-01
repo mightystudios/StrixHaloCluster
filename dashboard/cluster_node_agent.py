@@ -22,6 +22,7 @@ except ImportError:
 
 
 COMFYUI_RESTART_UNIT = "qwen3d8-comfyui-restart.service"
+SERVER_RESTART_UNIT = "qwen3d8-server-restart.service"
 
 
 def _run_iperf_direction(
@@ -131,16 +132,16 @@ def controller_action_allowed(config: dict[str, Any], client_ip: str) -> bool:
     return bool(controller_ip) and hmac.compare_digest(client_ip, controller_ip)
 
 
-def request_comfyui_restart(
-    config: dict[str, Any],
+def _start_restart_unit(
+    config: dict[str, Any], unit: str, label: str
 ) -> tuple[int, dict[str, Any]]:
-    """Start the restricted ComfyUI restart helper on the worker."""
+    """Start a restricted restart helper on the worker for the controller."""
 
     if str(config.get("role", "")).lower() != "peer":
         return 400, {"status": "invalid_role", "error": "worker role required"}
     try:
         completed = subprocess.run(
-            ["systemctl", "start", COMFYUI_RESTART_UNIT],
+            ["systemctl", "start", unit],
             check=False,
             capture_output=True,
             text=True,
@@ -157,8 +158,24 @@ def request_comfyui_restart(
         }
     return 202, {
         "status": "accepted",
-        "message": "worker ComfyUI restart requested",
+        "message": f"worker {label} restart requested",
     }
+
+
+def request_comfyui_restart(
+    config: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    """Start the restricted ComfyUI restart helper on the worker."""
+
+    return _start_restart_unit(config, COMFYUI_RESTART_UNIT, "ComfyUI")
+
+
+def request_server_restart(
+    config: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    """Start the restricted model-server restart helper on the worker."""
+
+    return _start_restart_unit(config, SERVER_RESTART_UNIT, "model server")
 
 
 class AgentHandler(BaseHTTPRequestHandler):
@@ -198,11 +215,15 @@ class AgentHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._json(403, {"status": "forbidden", "error": "invalid agent token"})
             return
-        if self.path not in {"/tests/usb4", "/actions/restart-comfyui"}:
+        if self.path not in {
+            "/tests/usb4",
+            "/actions/restart-comfyui",
+            "/actions/restart-server",
+        }:
             self._json(404, {"status": "not_found", "error": "unknown endpoint"})
             return
         config = getattr(self.server, "agent_config")
-        if self.path == "/actions/restart-comfyui":
+        if self.path in {"/actions/restart-comfyui", "/actions/restart-server"}:
             client_ip = str(self.client_address[0])
             if not controller_action_allowed(config, client_ip):
                 self._json(
@@ -243,6 +264,8 @@ class AgentHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/actions/restart-comfyui":
             status, response = request_comfyui_restart(config)
+        elif self.path == "/actions/restart-server":
+            status, response = request_server_restart(config)
         else:
             status, response = run_usb4_agent_test(config, body)
         self._json(status, response)

@@ -27,6 +27,7 @@ HY3D_SDPA_MODE="${HY3D_SDPA_MODE:-auto}"
 HY3D_SDPA_PROBE_SOURCE="${HY3D_SDPA_PROBE_SOURCE:-$SCRIPT_DIR/scripts/comfyui-hy3d-sdpa-probe.py}"
 HY3D_SDPA_PROBE="/usr/local/libexec/comfyui-hy3d-sdpa-probe.py"
 COMFYUI_PORT="${COMFYUI_PORT:-8188}"
+LLAMA_PORT="${LLAMA_PORT:-8081}"
 BIND_ADDR="${BIND_ADDR:-0.0.0.0}"
 COMFY_SERVICE_MODE="${COMFY_SERVICE_MODE:-auto}"
 LAN_NETS="${LAN_NETS:-10.0.0.0/8 172.16.0.0/12 192.168.0.0/16}"
@@ -94,7 +95,7 @@ Usage:
   sudo bash $SCRIPT_NAME --server <hostname> --peer <hostname> [options]
 
 Installs only:
-  - One local ComfyUI service (controller active, peer standby by default)
+  - One local ComfyUI service (active by default on both nodes)
   - One read-write NFS ComfyUI store shared by both nodes
   - One anonymous read-write Windows workspace share at \\\\<server>\\$COMFY_SMB_SHARE
   - LAN access to this node's ComfyUI web service
@@ -120,11 +121,12 @@ Paths and account:
 
 ComfyUI:
   --port <port>                Web service port (default: $COMFYUI_PORT)
+  --llama-port <port>           Local llama-server port ComfyUI waits for (default: $LLAMA_PORT)
   --comfy-cache <mode>         ram, classic, lru, or none
   --reserve-vram <gib>         GPU memory ComfyUI leaves free (default: $COMFY_RESERVE_VRAM)
   --hy3d-sdpa <mode>           auto, default, or math (default: $HY3D_SDPA_MODE)
-  --service-mode <mode>        active, standby, or auto; auto starts the
-                               server role and leaves the peer in standby
+  --service-mode <mode>        active, standby, or auto; auto starts both
+                               node services after their prerequisites are ready
   --preview <mode>             none, auto, latent2rgb, or taesd
   --enable-assets              Enable the shared-store asset scanner
   --disable-api-nodes          Disable frontend API nodes
@@ -220,6 +222,11 @@ while [ "$#" -gt 0 ]; do
       COMFYUI_PORT="$2"
       shift
       ;;
+    --llama-port)
+      need_arg "$1" "${2:-}"
+      LLAMA_PORT="$2"
+      shift
+      ;;
     --comfy-cache)
       need_arg "$1" "${2:-}"
       COMFY_CACHE_MODE="$2"
@@ -294,6 +301,8 @@ id "$TARGET_USER" >/dev/null 2>&1 || die "user '$TARGET_USER' does not exist; ru
 [[ "$SHARE_GID" =~ ^[0-9]+$ ]] || die "share GID must be numeric"
 [[ "$COMFYUI_PORT" =~ ^[0-9]+$ ]] || die "ComfyUI port must be numeric"
 [ "$COMFYUI_PORT" -ge 1 ] && [ "$COMFYUI_PORT" -le 65535 ] || die "ComfyUI port must be between 1 and 65535"
+[[ "$LLAMA_PORT" =~ ^[0-9]+$ ]] || die "llama-server port must be numeric"
+[ "$LLAMA_PORT" -ge 1 ] && [ "$LLAMA_PORT" -le 65535 ] || die "llama-server port must be between 1 and 65535"
 [[ "$CLUSTER_IFACE" =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,14}$ ]] || die "invalid private interface name: $CLUSTER_IFACE"
 [[ "$SHARE_GROUP" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || die "invalid shared group name: $SHARE_GROUP"
 [[ "$SERVER_IP" =~ ^([0-9]{1,3}[.]){3}[0-9]{1,3}$ ]] || die "invalid server IPv4 address: $SERVER_IP"
@@ -392,11 +401,11 @@ else
   OTHER_IP="$SERVER_IP"
 fi
 if [ "$COMFY_SERVICE_MODE" = "auto" ]; then
-  if [ "$IS_SERVER" = "1" ]; then
-    COMFY_SERVICE_MODE=active
-  else
-    COMFY_SERVICE_MODE=standby
-  fi
+  COMFY_SERVICE_MODE=active
+fi
+SERVICE_START_TIMEOUT=""
+if [ "$IS_PEER" = "1" ]; then
+  SERVICE_START_TIMEOUT="TimeoutStartSec=infinity"
 fi
 
 USER_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
@@ -621,11 +630,8 @@ prepare_comfyui_checkout() {
   ok "pinned and patched ComfyUI $COMFYUI_COMMIT"
 }
 
-if [ "$IS_SERVER" = "1" ]; then
-  QWEN_SERVICE_UNIT="qwen3d8-server.service"
-else
-  QWEN_SERVICE_UNIT="qwen3d8-rpc.service"
-fi
+# Signal topology: every node runs its own llama-server under this unit.
+QWEN_SERVICE_UNIT="qwen3d8-server.service"
 QWEN_WAS_ACTIVE=0
 QWEN_MAIN_PID_BEFORE=""
 
@@ -981,6 +987,7 @@ install_uv
 
 log "Installing the local ComfyUI checkout"
 install -D -m 0644 -o root -g root "$COMFYUI_PATCH_SOURCE" "$COMFYUI_PATCH"
+sed -i 's/\r$//' "$COMFYUI_PATCH"
 install -D -m 0755 -o root -g root "$HY3D_SDPA_PROBE_SOURCE" "$HY3D_SDPA_PROBE"
 prepare_comfyui_checkout
 
@@ -1227,6 +1234,11 @@ if [ "$IS_SERVER" = "1" ]; then
 fi
 verify_shared_workspace_access
 
+COMFY_WAIT_FOR_MODEL=0
+if [ "$IS_PEER" = "1" ]; then
+  COMFY_WAIT_FOR_MODEL=1
+fi
+
 cat > "$USER_HOME/.comfyui_provision.sh" <<'PROVISION'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -1235,6 +1247,20 @@ exec </dev/null
 export GIT_TERMINAL_PROMPT=0
 
 cd "$COMFY_DIR"
+
+ROCM_PATH="$COMFY_DIR/.venv/lib/python${COMFY_PY}/site-packages/_rocm_sdk_core"
+export ROCM_PATH HIP_PATH="$ROCM_PATH" PYTORCH_ROCM_ARCH="${ROCM_GFX:-gfx1151}"
+
+if [ "${COMFY_WAIT_FOR_MODEL:-0}" = "1" ]; then
+  echo "Waiting for local llama-server health before validating ROCm GPU availability"
+  while true; do
+    response="$(curl -sS --max-time 5 "http://127.0.0.1:${LLAMA_PORT:-8081}/health" 2>/dev/null || true)"
+    if [ "$response" = '{"status":"ok"}' ]; then
+      break
+    fi
+    sleep 10
+  done
+fi
 
 if [ -x .venv/bin/python ]; then
   existing_py="$(.venv/bin/python -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
@@ -1336,23 +1362,38 @@ PROVISION
 chown "$TARGET_USER:$TARGET_PRIMARY_GROUP" "$USER_HOME/.comfyui_provision.sh"
 chmod 0755 "$USER_HOME/.comfyui_provision.sh"
 
-if as_user "COMFY_DIR='$COMFY_DIR' UV_BIN='$UV_BIN' COMFY_PY='$COMFY_PY' TORCH_INDEX='$TORCH_INDEX' TORCH_EXPECTED_VERSION='$TORCH_EXPECTED_VERSION' TORCHVISION_EXPECTED_VERSION='$TORCHVISION_EXPECTED_VERSION' TORCHAUDIO_EXPECTED_VERSION='$TORCHAUDIO_EXPECTED_VERSION' ROCM_VERSION='$ROCM_VERSION' bash '$USER_HOME/.comfyui_provision.sh'"; then
+PROVISION_ENV="COMFY_DIR='$COMFY_DIR' UV_BIN='$UV_BIN' COMFY_PY='$COMFY_PY' TORCH_INDEX='$TORCH_INDEX' TORCH_EXPECTED_VERSION='$TORCH_EXPECTED_VERSION' TORCHVISION_EXPECTED_VERSION='$TORCHVISION_EXPECTED_VERSION' TORCHAUDIO_EXPECTED_VERSION='$TORCHAUDIO_EXPECTED_VERSION' ROCM_VERSION='$ROCM_VERSION' ROCM_GFX='$ROCM_GFX' COMFY_WAIT_FOR_MODEL='$COMFY_WAIT_FOR_MODEL' LLAMA_PORT='$LLAMA_PORT'"
+if as_user "$PROVISION_ENV bash '$USER_HOME/.comfyui_provision.sh'"; then
   ok "ComfyUI Python environment ready"
 else
-  die "ComfyUI Python provisioning failed; rerun: sudo -u $TARGET_USER bash $USER_HOME/.comfyui_provision.sh"
+  die "ComfyUI Python provisioning failed; rerun: sudo -u $TARGET_USER env $PROVISION_ENV bash $USER_HOME/.comfyui_provision.sh"
 fi
 
 COMFY_ROCM_PATH="$COMFY_DIR/.venv/lib/python$COMFY_PY/site-packages/_rocm_sdk_core"
 HY3D_SDPA_STATE_FILE="$COMFY_LOCAL_CACHE/hy3d-sdpa-mode"
 
 log "Selecting a Hunyuan3D SDPA backend with isolated GPU probes"
-if as_user "ROCM_PATH='$COMFY_ROCM_PATH' HIP_PATH='$COMFY_ROCM_PATH' PYTORCH_ROCM_ARCH='$ROCM_GFX' '$COMFY_DIR/.venv/bin/python' '$HY3D_SDPA_PROBE' --requested-mode '$HY3D_SDPA_MODE' --state-file '$HY3D_SDPA_STATE_FILE'"; then
-  ok "Hunyuan3D SDPA compatibility probe completed"
+if [ "$IS_PEER" = "1" ] \
+    && ! as_user "ROCM_PATH='$COMFY_ROCM_PATH' HIP_PATH='$COMFY_ROCM_PATH' PYTORCH_ROCM_ARCH='$ROCM_GFX' '$COMFY_DIR/.venv/bin/python' -c 'import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)'"; then
+  case "$HY3D_SDPA_MODE" in
+    auto|math)
+      HY3D_SDPA_SELECTED=math
+      printf '%s\n' "$HY3D_SDPA_SELECTED" > "$HY3D_SDPA_STATE_FILE"
+      chown "$TARGET_USER:$TARGET_PRIMARY_GROUP" "$HY3D_SDPA_STATE_FILE"
+      warn "peer GPU is not available during setup; deferring GPU probes and using the tested Math SDPA fallback"
+      ;;
+    default)
+      die "default Hunyuan3D SDPA was requested, but the peer GPU is not available during setup"
+      ;;
+  esac
 else
-  die "Hunyuan3D SDPA compatibility probe failed; no safe backend policy was selected"
+  if as_user "ROCM_PATH='$COMFY_ROCM_PATH' HIP_PATH='$COMFY_ROCM_PATH' PYTORCH_ROCM_ARCH='$ROCM_GFX' '$COMFY_DIR/.venv/bin/python' '$HY3D_SDPA_PROBE' --requested-mode '$HY3D_SDPA_MODE' --state-file '$HY3D_SDPA_STATE_FILE'"; then
+    ok "Hunyuan3D SDPA compatibility probe completed"
+  else
+    die "Hunyuan3D SDPA compatibility probe failed; no safe backend policy was selected"
+  fi
+  HY3D_SDPA_SELECTED="$(tr -d '[:space:]' < "$HY3D_SDPA_STATE_FILE")"
 fi
-
-HY3D_SDPA_SELECTED="$(tr -d '[:space:]' < "$HY3D_SDPA_STATE_FILE")"
 case "$HY3D_SDPA_SELECTED" in
   default)
     HY3D_FORCE_MATH_SDPA=0
@@ -1442,12 +1483,13 @@ if [ "$IS_PEER" = "1" ]; then
 #!/usr/bin/env bash
 set -u
 
-for _ in \$(seq 1 40); do
+echo "comfy-store-wait: waiting for shared store at $COMFY_ROOT"
+while true; do
   ls "$COMFY_ROOT/" >/dev/null 2>&1 || true
   if findmnt -T "$COMFY_ROOT" -n -o FSTYPE 2>/dev/null | grep nfs >/dev/null; then
     if [ -r "$COMFY_ROOT/.cluster-ids" ]; then
-      server_uid="\$(awk -F= '\$1==\"TARGET_UID\"{print \$2}' "$COMFY_ROOT/.cluster-ids")"
-      server_gid="\$(awk -F= '\$1==\"SHARE_GID\"{print \$2}' "$COMFY_ROOT/.cluster-ids")"
+      server_uid="\$(awk -F= '\$1=="TARGET_UID"{print \$2}' "$COMFY_ROOT/.cluster-ids")"
+      server_gid="\$(awk -F= '\$1=="SHARE_GID"{print \$2}' "$COMFY_ROOT/.cluster-ids")"
       if [ -n "\$server_uid" ] && [ "\$server_uid" != "$(id -u "$TARGET_USER")" ]; then
         echo "comfy-store-wait: UID mismatch for $TARGET_USER (local $(id -u "$TARGET_USER"), server \$server_uid)" >&2
         exit 1
@@ -1457,13 +1499,17 @@ for _ in \$(seq 1 40); do
         exit 1
       fi
     fi
-    exit 0
+    echo "comfy-store-wait: waiting for llama-server on 127.0.0.1:$LLAMA_PORT to become ready"
+    while true; do
+      response="\$(curl -sS --max-time 5 "http://127.0.0.1:$LLAMA_PORT/health" 2>/dev/null || true)"
+      if [ "\$response" = '{"status":"ok"}' ]; then
+        exit 0
+      fi
+      sleep 10
+    done
   fi
   sleep 3
 done
-
-echo "comfy-store-wait: $COMFY_ROOT is not mounted from $SERVER_HOST" >&2
-exit 1
 WAIT
   chmod 0755 /usr/local/bin/comfy-store-wait
 
@@ -1504,6 +1550,7 @@ $SERVICE_MOUNT_GATE
 ExecStart=$COMFY_DIR/.venv/bin/python $COMFY_DIR/main.py --listen $BIND_ADDR --port $COMFYUI_PORT $COMFY_MANAGER_FLAG $COMFY_TEMP_FLAG $COMFY_TUNE_FLAGS
 Restart=on-failure
 RestartSec=5
+$SERVICE_START_TIMEOUT
 
 [Install]
 WantedBy=multi-user.target
@@ -1516,9 +1563,10 @@ if [ "$COMFY_SERVICE_MODE" = "standby" ]; then
   ok "comfyui.service installed in standby and disabled at boot"
 else
   ensure_boot_unit comfyui.service
-  if [ "$IS_PEER" = "1" ] && ! findmnt -T "$COMFY_ROOT" -n -o FSTYPE 2>/dev/null | grep nfs >/dev/null; then
-    systemctl start --no-block comfyui.service >/dev/null 2>&1 || true
-    warn "comfyui.service is enabled and waiting for the shared NFS store"
+  if [ "$IS_PEER" = "1" ]; then
+    systemctl restart --no-block comfyui.service >/dev/null 2>&1 \
+      || die "could not queue comfyui.service start"
+    ok "comfyui.service enabled; waiting for the shared store and local llama-server"
   elif systemctl restart comfyui.service >/dev/null 2>&1; then
     ok "comfyui.service running on $BIND_ADDR:$COMFYUI_PORT"
   else
@@ -1584,6 +1632,9 @@ if [ "$COMFY_SERVICE_MODE" = "active" ]; then
   echo "  Web service:   http://$LAN_IP:$COMFYUI_PORT"
 else
   echo "  Web service:   standby; start manually with: sudo systemctl start comfyui.service"
+fi
+if [ "$IS_PEER" = "1" ] && [ "$COMFY_SERVICE_MODE" = "active" ]; then
+  echo "  Startup gate:  shared store and llama-server health on port $LLAMA_PORT"
 fi
 echo "  Shared store:  $COMFY_ROOT"
 if [ "$IS_SERVER" = "1" ]; then
