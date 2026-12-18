@@ -14,7 +14,7 @@ A dashboard helps me monitor the health and status of the cluster, which is also
 
 - **Turnkey scripts.*** Start with a fresh Ubuntu install and the scripts handle all the rest.
 - **One shared model library.** The controller stores one copy of the LLM, projector, and MTP head; the peer reads them over USB4 NFS.
-- **Two local inference servers.** Each node loads the shared artifacts into its own memory. A session-aware router presents them through one OpenAI-compatible endpoint.
+- **Two local inference servers.** Each node loads the shared artifacts into its own memory. A slot-aware router checks both servers' live slot status and atomically reserves an idle slot for each inference request through one OpenAI-compatible endpoint.
 - **Content generation alongside inference.** Run ComfyUI on both nodes with one shared workspace for models, custom nodes, workflows, inputs, and outputs.
 - **Cluster at a glance.** Monitor health, resources, USB4, and per-node inference capacity from the dashboard.
 - **Made for Strix Halo.** Setup scripts configure the private USB4 link, ROCm, llama.cpp, ComfyUI, and supporting services.

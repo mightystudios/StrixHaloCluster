@@ -195,8 +195,14 @@ current API does not authenticate human identities, so an idle Open WebUI
 browser session cannot be distinguished from an idle client connection.
 
 Each node reports its own llama-server health, slots, and local listener
-state; the controller router load-balances the shared `/v1` endpoint across
-the two nodes with conversation affinity.
+state. The controller's Nginx router requires `libnginx-mod-http-lua`. For
+each inference request, it checks both servers' `/slots` endpoints in
+controller-then-peer order, atomically reserves the first reported idle slot,
+and sends the request to that node. This does not depend on client IP
+addresses or session IDs. If no unreserved idle slot is available, the router
+returns HTTP 503 instead of queueing the request on a busy node. Reservations
+are released when the proxied request completes. This is request-level
+assignment; successive turns in one conversation may use different nodes.
 
 The USB4 throughput test is executed by the worker agent against the
 controller's existing private `iperf3` service, then reports both worker-to-

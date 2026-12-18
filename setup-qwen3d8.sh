@@ -940,7 +940,8 @@ FSTAB
     || die "could not mount the shared model store from $CLUSTER_SERVER_IP; start the controller model setup first"
   local mount_source mount_type mount_options
   read -r mount_source mount_type mount_options < <(
-    findmnt -T "$MODEL_ROOT" -n -o SOURCE,FSTYPE,OPTIONS
+    findmnt --kernel --mountpoint "$MODEL_ROOT" --types nfs4 \
+      --noheadings --output SOURCE,FSTYPE,OPTIONS
   )
   [[ "$mount_source" == "$CLUSTER_SERVER_IP:$MODEL_ROOT" ]] \
     || die "$MODEL_ROOT is not mounted from the controller (source: $mount_source)"
@@ -1297,23 +1298,16 @@ install_open_webui() {
     > "$CONFIG_ROOT/openwebui-image.digest" 2>/dev/null || true
   ok "Open WebUI container started with restart=always"
 
-  # Session-aware router: both node llama-servers appear as one OpenAI
-  # endpoint. Each client session is placed on a node that is not already
-  # serving a request and stays there while it is active, keyed by
-  # X-Session-Id when the client sends one and by its TCP connection
-  # otherwise, so concurrent sessions from one workstation land on
-  # different nodes. A stopped session that resumes later is placed on an
-  # available node instead of assuming its previous node is free. When the
-  # Lua module is unavailable the router falls back to a static
-  # consistent hash on client address.
-  local router_lua=0
+  # Each API request reserves one idle llama-server slot across both nodes.
+  # Reservation keys are per backend slot, so clients need no session ID and
+  # concurrent requests cannot claim the same observed-idle slot.
+  apt-get install -y libnginx-mod-http-lua lua-cjson >/dev/null \
+    || die "failed to install the Nginx Lua module and JSON parser; slot-aware routing is required"
   dpkg -s libnginx-mod-http-lua >/dev/null 2>&1 \
-    || apt-get install -y libnginx-mod-http-lua >/dev/null 2>&1 || true
-  dpkg -s libnginx-mod-http-lua >/dev/null 2>&1 && router_lua=1
+    || die "libnginx-mod-http-lua is required for slot-aware routing"
 
-  if [ "$router_lua" = "1" ]; then
-    cat > /etc/nginx/sites-available/qwen3d8 <<NGINX
-lua_shared_dict qwen3d8_affinity 128k;
+  cat > /etc/nginx/sites-available/qwen3d8 <<NGINX
+lua_shared_dict qwen3d8_slots 128k;
 
 upstream qwen3d8_node_local {
     server 127.0.0.1:$LLAMA_PORT max_fails=3 fail_timeout=15s;
@@ -1329,88 +1323,69 @@ server {
     server_name _;
 
     client_max_body_size 100m;
-
     set \$qwen3d8_upstream qwen3d8_node_local;
+
+    location = /_qwen3d8_slots_local {
+        internal;
+        proxy_pass http://qwen3d8_node_local/slots;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 2s;
+    }
+
+    location = /_qwen3d8_slots_peer {
+        internal;
+        proxy_pass http://qwen3d8_node_peer/slots;
+        proxy_connect_timeout 1s;
+        proxy_read_timeout 2s;
+    }
+
+    location = /v1/models {
+        proxy_pass http://qwen3d8_node_local/v1/models;
+    }
 
     location /v1/ {
         access_by_lua_block {
-            local shm = ngx.shared.qwen3d8_affinity
-            local SESSION_TTL = 600
-            local ADDR_TTL = 3600
-            local INFLIGHT_TTL = 1800
-            local NODES = {
+            local cjson = require "cjson.safe"
+            local shm = ngx.shared.qwen3d8_slots
+            local nodes = {
                 { name = "local", upstream = "qwen3d8_node_local",
-                  host = "127.0.0.1", port = $LLAMA_PORT },
+                  path = "/_qwen3d8_slots_local" },
                 { name = "peer", upstream = "qwen3d8_node_peer",
-                  host = "$ROUTER_PEER_IP", port = $LLAMA_PORT },
+                  path = "/_qwen3d8_slots_peer" },
             }
 
-            local function inflight(name)
-                return shm:get("inflight:" .. name) or 0
-            end
-
-            local function alive(node)
-                local sock = ngx.socket.tcp()
-                sock:settimeouts(200, 200, 200)
-                local ok = sock:connect(node.host, node.port)
-                if ok then sock:close() end
-                return ok and true or false
-            end
-
-            local candidates = {}
-            for _, node in ipairs(NODES) do
-                if alive(node) then candidates[#candidates + 1] = node end
-            end
-            if #candidates == 0 then candidates = NODES end
-
-            local sid = ngx.var.http_x_session_id
-            local key
-            if sid and sid ~= "" then
-                key = "sid:" .. sid
-            else
-                key = "conn:" .. ngx.var.remote_addr .. ":" .. ngx.var.remote_port
-            end
-
-            local home = shm:get("addr:" .. ngx.var.remote_addr)
-            local chosen
-            local sticky = shm:get(key)
-            for _, node in ipairs(candidates) do
-                if node.name == sticky then chosen = node break end
-            end
-            if not chosen then
-                for _, node in ipairs(candidates) do
-                    if node.name == home and inflight(node.name) == 0 then
-                        chosen = node break
-                    end
-                end
-            end
-            if not chosen then
-                chosen = candidates[1]
-                for _, node in ipairs(candidates) do
-                    local load = inflight(node.name)
-                    local best = inflight(chosen.name)
-                    local tie_off_home = load == best and chosen.name == home
-                        and node.name ~= home and load > 0
-                    if load < best or tie_off_home then
-                        chosen = node
+            for _, node in ipairs(nodes) do
+                local response = ngx.location.capture(node.path)
+                if response and response.status == ngx.HTTP_OK then
+                    local slots = cjson.decode(response.body)
+                    if type(slots) == "table" then
+                        table.sort(slots, function(a, b)
+                            local a_id = type(a) == "table" and tonumber(a.id) or nil
+                            local b_id = type(b) == "table" and tonumber(b.id) or nil
+                            return (a_id or math.huge) < (b_id or math.huge)
+                        end)
+                        for _, slot in ipairs(slots) do
+                            local id = type(slot) == "table" and tonumber(slot.id) or nil
+                            if id and slot.is_processing == false then
+                                local key = "slot:" .. node.name .. ":" .. id
+                                if shm:add(key, "reserved", 3900) then
+                                    ngx.ctx.qwen3d8_slot_key = key
+                                    ngx.var.qwen3d8_upstream = node.upstream
+                                    return
+                                end
+                            end
+                        end
                     end
                 end
             end
 
-            shm:set(key, chosen.name, SESSION_TTL)
-            shm:set("addr:" .. ngx.var.remote_addr, chosen.name, ADDR_TTL)
-            shm:incr("inflight:" .. chosen.name, 1, 0, INFLIGHT_TTL)
-            ngx.ctx.qwen3d8_node = chosen.name
-            ngx.var.qwen3d8_upstream = chosen.upstream
+            return ngx.exit(ngx.HTTP_SERVICE_UNAVAILABLE)
         }
 
         log_by_lua_block {
-            local node = ngx.ctx.qwen3d8_node
-            if node then
-                local left = ngx.shared.qwen3d8_affinity:incr("inflight:" .. node, -1)
-                if left and left < 0 then
-                    ngx.shared.qwen3d8_affinity:set("inflight:" .. node, 0)
-                end
+            local key = ngx.ctx.qwen3d8_slot_key
+            if key then
+                ngx.shared.qwen3d8_slots:delete(key)
             end
         }
 
@@ -1419,7 +1394,7 @@ server {
         proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
-        proxy_next_upstream error timeout http_502 http_503 http_504;
+        proxy_next_upstream off;
     }
 
     location / {
@@ -1436,60 +1411,8 @@ server {
     }
 }
 NGINX
-    rm -f /etc/nginx/sites-enabled/default
-    ln -sfn /etc/nginx/sites-available/qwen3d8 /etc/nginx/sites-enabled/qwen3d8
-    if ! nginx -t >/dev/null 2>&1; then
-      warn "Nginx Lua session router failed validation; falling back to consistent-hash routing"
-      router_lua=0
-    fi
-  fi
-
-  if [ "$router_lua" != "1" ]; then
-    cat > /etc/nginx/sites-available/qwen3d8 <<NGINX
-map \$http_x_session_id\$remote_addr \$qwen3d8_route_key {
-    default \$http_x_session_id\$remote_addr;
-}
-
-upstream qwen3d8_nodes {
-    hash \$qwen3d8_route_key consistent;
-    server 127.0.0.1:$LLAMA_PORT max_fails=3 fail_timeout=15s;
-    server $ROUTER_PEER_IP:$LLAMA_PORT max_fails=3 fail_timeout=15s;
-}
-
-server {
-    listen $NGINX_PORT default_server;
-    listen [::]:$NGINX_PORT default_server;
-    server_name _;
-
-    client_max_body_size 100m;
-
-    location /v1/ {
-        proxy_pass http://qwen3d8_nodes/v1/;
-        proxy_http_version 1.1;
-        proxy_buffering off;
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-        proxy_next_upstream error timeout http_502 http_503 http_504;
-    }
-
-    location / {
-        proxy_pass http://127.0.0.1:$WEBUI_HOST_PORT;
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-    }
-}
-NGINX
-    rm -f /etc/nginx/sites-enabled/default
-    ln -sfn /etc/nginx/sites-available/qwen3d8 /etc/nginx/sites-enabled/qwen3d8
-  fi
-
+  rm -f /etc/nginx/sites-enabled/default
+  ln -sfn /etc/nginx/sites-available/qwen3d8 /etc/nginx/sites-enabled/qwen3d8
   nginx -t
   ensure_boot_unit nginx.service
   systemctl restart nginx.service
